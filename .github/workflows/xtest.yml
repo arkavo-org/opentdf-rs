@@ -69,8 +69,9 @@ jobs:
       PLATFORM_REF_IN: ${{ inputs.platform-ref || 'latest' }}
       OTDFCTL_REF_IN: ${{ inputs.otdfctl-ref || 'latest' }}
       GH_TOKEN: ${{ github.token }}
-      # Live main while community suite tracks Stage-1 rust ↔ go there.
-      TESTS_FALLBACK_REF: main
+      # TODO: back to main once arkavo-org/opentdf-tests#16 merges (installed
+      # otdfctl for ML-KEM keys, km2, mlkem-768-encrypt gate).
+      TESTS_FALLBACK_REF: feat/pqc-xtest-green
     steps:
       - name: Resolve pins
         id: resolve
