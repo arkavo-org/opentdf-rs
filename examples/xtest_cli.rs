@@ -263,11 +263,23 @@ async fn encrypt(
 
     // Create policy
     let policy = opentdf::Policy::new(uuid::Uuid::new_v4().to_string(), vec![], vec![]);
+    // XT_WITH_ATTRIBUTES: comma-separated attribute value FQNs (xtest `attr_values`).
+    let attribute_fqns = attribute_fqns_from_env();
+    if !attribute_fqns.is_empty() && format != TdfFormat::Zip {
+        return Err("XT_WITH_ATTRIBUTES needs the tdf container".into());
+    }
 
     // Encrypt based on format
     let (encrypted, symmetric_key) = match format {
         TdfFormat::Zip => {
-            encrypt_zip(&plaintext, &config, &policy, kas_public_key.as_deref()).await?
+            encrypt_zip(
+                &plaintext,
+                &config,
+                &policy,
+                &attribute_fqns,
+                kas_public_key.as_deref(),
+            )
+            .await?
         }
         TdfFormat::Json => {
             let kas_key =
@@ -295,42 +307,197 @@ async fn encrypt(
     Ok(())
 }
 
-/// Stage-1 ztdf encrypt: Connect PublicKey + RSA-OAEP wrap + ZIP archive.
+/// Attribute value FQNs from `XT_WITH_ATTRIBUTES` (comma-separated).
+fn attribute_fqns_from_env() -> Vec<String> {
+    std::env::var("XT_WITH_ATTRIBUTES")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The policy JSON written into the TDF. With attributes it takes the Go
+/// SDK's `dataAttributes` shape, which the KAS reads for access decisions.
+fn policy_json(
+    policy: &opentdf::Policy,
+    attribute_fqns: &[String],
+) -> Result<String, Box<dyn std::error::Error>> {
+    if attribute_fqns.is_empty() {
+        return Ok(policy.to_json()?);
+    }
+    let data_attributes: Vec<serde_json::Value> = attribute_fqns
+        .iter()
+        .map(|fqn| {
+            serde_json::json!({
+                "attribute": fqn,
+                "displayName": "",
+                "isDefault": false,
+                "pubKey": "",
+                "kasURL": "",
+            })
+        })
+        .collect();
+    Ok(serde_json::to_string(&serde_json::json!({
+        "uuid": policy.uuid,
+        "body": { "dataAttributes": data_attributes, "dissem": null },
+    }))?)
+}
+
+/// The Connect base of a KAS URI: the URI without a trailing `/kas`.
+fn kas_connect_root(kas_uri: &str) -> String {
+    let trimmed = kas_uri.trim_end_matches('/');
+    trimmed.strip_suffix("/kas").unwrap_or(trimmed).to_string()
+}
+
+/// One KAS key a payload key share is wrapped to.
+struct WrapTarget {
+    kas_uri: String,
+    kid: Option<String>,
+    public_key_pem: String,
+    algorithm: opentdf::autoconfigure::KeyAlgorithm,
+}
+
+/// The key splits to wrap the payload key to: from the attributes' key
+/// mappings when `XT_WITH_ATTRIBUTES` names values that map to keys,
+/// otherwise the default KAS's key.
+async fn plan_wrap_targets(
+    config: &Config,
+    attribute_fqns: &[String],
+    offline_pem: Option<&str>,
+) -> Result<Vec<Vec<WrapTarget>>, Box<dyn std::error::Error>> {
+    use opentdf::autoconfigure::{
+        KeyAlgorithm, fetch_attribute_values, parse_attribute_values, plan_key_splits,
+    };
+
+    if let Some(pem) = offline_pem {
+        return Ok(vec![vec![WrapTarget {
+            kas_uri: config.kas_url.clone(),
+            kid: None,
+            public_key_pem: pem.to_string(),
+            algorithm: KeyAlgorithm::Unspecified,
+        }]]);
+    }
+
+    let http_client = opentdf::tls::http_client().expect("HTTP client");
+    let mut plan = Vec::new();
+    if !attribute_fqns.is_empty() {
+        let token = fetch_access_token(config).await?;
+        let response = fetch_attribute_values(
+            &http_client,
+            &config.platform_root(),
+            &token,
+            attribute_fqns,
+        )
+        .await?;
+        let values = parse_attribute_values(&response, attribute_fqns)?;
+        for split in plan_key_splits(&values) {
+            let mut targets = Vec::with_capacity(split.len());
+            for key in split {
+                let (public_key_pem, kid) = match key.public_key_pem {
+                    Some(pem) => (pem, key.kid),
+                    None => {
+                        // Legacy grant naming only the KAS: ask it for its key.
+                        let url = format!(
+                            "{}/kas.AccessService/PublicKey",
+                            kas_connect_root(&key.kas_uri)
+                        );
+                        let r = opentdf::kas_key::fetch_kas_public_key_connect(&url, &http_client)
+                            .await?;
+                        (r.public_key, Some(r.kid))
+                    }
+                };
+                println!(
+                    "  attribute key: {} kid={} alg={:?}",
+                    key.kas_uri,
+                    kid.as_deref().unwrap_or("-"),
+                    key.algorithm
+                );
+                targets.push(WrapTarget {
+                    kas_uri: key.kas_uri,
+                    kid,
+                    public_key_pem,
+                    algorithm: key.algorithm,
+                });
+            }
+            plan.push(targets);
+        }
+    }
+    if !plan.is_empty() {
+        return Ok(plan);
+    }
+
+    // No attribute keys: the default KAS's key.
+    let kas_pk_url = format!("{}/kas.AccessService/PublicKey", config.platform_root());
+    println!("Fetching KAS public key from {}", kas_pk_url);
+    // XT_WITH_MLKEM=true (local switch, like XT_WITH_ECWRAP) asks the KAS
+    // for its ML-KEM-1024 key (mlkem:1024).
+    let kas_key_response = if std::env::var("XT_WITH_MLKEM").is_ok_and(|v| v == "true" || v == "1")
+    {
+        opentdf::kas_key::fetch_kas_mlkem_public_key_connect(&kas_pk_url, &http_client).await?
+    } else {
+        opentdf::kas_key::fetch_kas_public_key_connect(&kas_pk_url, &http_client).await?
+    };
+    println!("  kid={}", kas_key_response.kid);
+    Ok(vec![vec![WrapTarget {
+        kas_uri: config.kas_url.clone(),
+        kid: Some(kas_key_response.kid),
+        public_key_pem: kas_key_response.public_key,
+        algorithm: KeyAlgorithm::Unspecified,
+    }]])
+}
+
+/// Wrap a payload key share to one KAS key: `mlkem-wrapped` for ML-KEM-1024,
+/// RSA-OAEP `wrapped` for RSA. Returns (key access type, wrappedKey).
+fn wrap_share(
+    target: &WrapTarget,
+    share: &[u8],
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    use opentdf::autoconfigure::KeyAlgorithm;
+    let pem = &target.public_key_pem;
+    match target.algorithm {
+        KeyAlgorithm::MlKem1024 | KeyAlgorithm::MlKem768 => Ok((
+            opentdf_protocol::key_access_type::MLKEM_WRAPPED.to_string(),
+            // Refuses ML-KEM-768: new content is wrapped to ML-KEM-1024 only.
+            opentdf::wrap_key_with_mlkem(pem, share)?,
+        )),
+        KeyAlgorithm::Rsa2048 | KeyAlgorithm::Rsa4096 => Ok((
+            "wrapped".to_string(),
+            opentdf::wrap_key_with_rsa_oaep(share, pem)?,
+        )),
+        KeyAlgorithm::Unspecified if opentdf::is_mlkem_public_key_pem(pem) => Ok((
+            opentdf_protocol::key_access_type::MLKEM_WRAPPED.to_string(),
+            opentdf::wrap_key_with_mlkem(pem, share)?,
+        )),
+        KeyAlgorithm::Unspecified => Ok((
+            "wrapped".to_string(),
+            opentdf::wrap_key_with_rsa_oaep(share, pem)?,
+        )),
+        other => Err(format!(
+            "KAS key {} (kid {}) uses {:?}, which this SDK does not wrap to",
+            target.kas_uri,
+            target.kid.as_deref().unwrap_or("-"),
+            other
+        )
+        .into()),
+    }
+}
+
+/// Stage-1 ztdf encrypt: KAS key(s) from attribute key mappings or the
+/// default KAS, RSA-OAEP or ML-KEM-1024 wrap, ZIP archive.
 async fn encrypt_zip(
     plaintext: &[u8],
     config: &Config,
     policy: &opentdf::Policy,
+    attribute_fqns: &[String],
     offline_pem: Option<&str>,
 ) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
     use opentdf::TdfArchiveMemoryBuilder;
-    use opentdf::manifest::{
-        IntegrityInformationExt, KeyAccessExt, Segment, TdfManifest, TdfManifestExt,
-    };
-    use opentdf::wrap_key_with_rsa_oaep;
+    use opentdf::manifest::{IntegrityInformationExt, KeyAccessExt, Segment, TdfManifest};
     use opentdf_crypto::TdfEncryption;
 
-    let kas_url = &config.kas_url;
-
-    // Fetch or use offline KAS RSA public key
-    let (public_key_pem, kid): (String, Option<String>) = if let Some(pem) = offline_pem {
-        (pem.to_string(), None)
-    } else {
-        let http_client = opentdf::tls::http_client().expect("HTTP client");
-        let root = config.platform_root();
-        let kas_pk_url = format!("{}/kas.AccessService/PublicKey", root);
-        println!("Fetching KAS public key from {}", kas_pk_url);
-        // XT_WITH_MLKEM=true (local switch, like XT_WITH_ECWRAP) asks the KAS
-        // for its ML-KEM-1024 key (mlkem:1024).
-        let kas_key_response = if std::env::var("XT_WITH_MLKEM")
-            .is_ok_and(|v| v == "true" || v == "1")
-        {
-            opentdf::kas_key::fetch_kas_mlkem_public_key_connect(&kas_pk_url, &http_client).await?
-        } else {
-            opentdf::kas_key::fetch_kas_public_key_connect(&kas_pk_url, &http_client).await?
-        };
-        println!("  kid={}", kas_key_response.kid);
-        (kas_key_response.public_key, Some(kas_key_response.kid))
-    };
+    let plan = plan_wrap_targets(config, attribute_fqns, offline_pem).await?;
 
     // Create encryption with random key
     let tdf_encryption = TdfEncryption::new()?;
@@ -340,39 +507,39 @@ async fn encrypt_zip(
     let segment_size = 2 * 1024 * 1024; // 2MB segments
     let segmented = tdf_encryption.encrypt_with_segments(plaintext, segment_size)?;
 
-    // Wrap the payload key: ML-KEM-1024 KAS key -> `mlkem-wrapped`,
-    // otherwise RSA-OAEP (go default ztdf)
-    let mlkem = opentdf::is_mlkem_public_key_pem(&public_key_pem);
-    let wrapped_key = if mlkem {
-        opentdf::wrap_key_with_mlkem(&public_key_pem, tdf_encryption.payload_key())?
-    } else {
-        wrap_key_with_rsa_oaep(tdf_encryption.payload_key(), &public_key_pem)?
-    };
-
     // Build manifest.
     // Do not set payload.tdf_spec_version: go/Swift omit it; otdf-python's strict
     // ManifestPayload rejects the unknown field (rust→python Stage-2).
-    let mut manifest = TdfManifest::new("0.payload".to_string(), kas_url.to_string());
+    let mut manifest = TdfManifest::new("0.payload".to_string(), config.kas_url.to_string());
     manifest.encryption_information.method.algorithm = "AES-256-GCM".to_string();
     manifest.encryption_information.method.iv = String::new();
 
     // Set policy
-    manifest.set_policy(policy)?;
+    let policy_json = policy_json(policy, attribute_fqns)?;
+    manifest.set_policy_raw(&policy_json);
 
-    // Generate policy binding
-    let policy_json = policy.to_json()?;
-    manifest.encryption_information.key_access[0]
-        .generate_policy_binding_raw(&policy_json, tdf_encryption.payload_key())?;
-
-    // Set wrapped key + kid
-    manifest.encryption_information.key_access[0].wrapped_key = wrapped_key;
-    if mlkem {
-        manifest.encryption_information.key_access[0].access_type =
-            opentdf_protocol::key_access_type::MLKEM_WRAPPED.to_string();
+    // One share per split (the payload key itself when there is one split);
+    // every key in a split wraps that split's share. Split ids only when the
+    // plan has more than one key, as the Go SDK writes them.
+    let shares = opentdf::key_split::split_key(tdf_encryption.payload_key(), plan.len())?;
+    let key_count: usize = plan.iter().map(Vec::len).sum();
+    let template = manifest.encryption_information.key_access[0].clone();
+    let mut key_access = Vec::with_capacity(key_count);
+    for (split, share) in plan.iter().zip(shares.iter()) {
+        let sid = (key_count > 1).then(|| uuid::Uuid::new_v4().to_string());
+        for target in split {
+            let (access_type, wrapped_key) = wrap_share(target, share)?;
+            let mut kao = template.clone();
+            kao.access_type = access_type;
+            kao.url = target.kas_uri.clone();
+            kao.kid = target.kid.clone();
+            kao.sid = sid.clone();
+            kao.wrapped_key = wrapped_key;
+            kao.generate_policy_binding_raw(&policy_json, share)?;
+            key_access.push(kao);
+        }
     }
-    if let Some(kid) = kid {
-        manifest.encryption_information.key_access[0].kid = Some(kid);
-    }
+    manifest.encryption_information.key_access = key_access;
 
     // Add segment information
     for seg_info in &segmented.segment_info {
@@ -707,6 +874,74 @@ async fn decrypt(
     Ok(())
 }
 
+/// Session key from `XT_WITH_SESSION_KEY_ALGORITHM` (xtest's
+/// `session_key_algorithm`); `None` follows the key access objects.
+fn session_key_type_from_env() -> Result<Option<opentdf::KeyType>, Box<dyn std::error::Error>> {
+    let Ok(alg) = std::env::var("XT_WITH_SESSION_KEY_ALGORITHM") else {
+        return Ok(None);
+    };
+    match alg.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "rsa:2048" => Ok(Some(opentdf::KeyType::RSA)),
+        "mlkem:1024" => Ok(Some(opentdf::KeyType::MlKem1024)),
+        other => Err(format!("unsupported session key algorithm {other}").into()),
+    }
+}
+
+/// The KAS servers a rewrap may go to.
+struct KasAllowlist {
+    any: bool,
+    roots: Vec<String>,
+}
+
+impl KasAllowlist {
+    fn permits(&self, root: &str) -> bool {
+        self.any || self.roots.iter().any(|r| r.eq_ignore_ascii_case(root))
+    }
+}
+
+/// The platform's own KAS, every KAS registered with the platform, and any in
+/// `XT_WITH_KAS_ALLOW_LIST`; `XT_WITH_IGNORE_KAS_ALLOWLIST=true` allows any.
+async fn kas_allowlist(
+    config: &Config,
+    token: &str,
+) -> Result<KasAllowlist, Box<dyn std::error::Error>> {
+    if std::env::var("XT_WITH_IGNORE_KAS_ALLOWLIST").is_ok_and(|v| v == "true") {
+        return Ok(KasAllowlist {
+            any: true,
+            roots: vec![],
+        });
+    }
+    // An explicit list replaces the default, as in the Go SDK.
+    let mut roots = Vec::new();
+    for var in ["XT_WITH_KAS_ALLOW_LIST", "XT_WITH_KAS_ALLOWLIST"] {
+        if let Ok(list) = std::env::var(var) {
+            roots.extend(
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(kas_connect_root),
+            );
+        }
+    }
+    if !roots.is_empty() {
+        return Ok(KasAllowlist { any: false, roots });
+    }
+    roots = vec![config.platform_root(), kas_connect_root(&config.kas_url)];
+    let http_client = opentdf::tls::http_client().expect("HTTP client");
+    match opentdf::autoconfigure::fetch_registered_kas_uris(
+        &http_client,
+        &config.platform_root(),
+        token,
+    )
+    .await
+    {
+        Ok(uris) => roots.extend(uris.iter().map(|u| kas_connect_root(u))),
+        Err(e) => eprintln!("warning: could not list registered KAS servers: {e}"),
+    }
+    Ok(KasAllowlist { any: false, roots })
+}
+
 async fn decrypt_zip(
     encrypted: &[u8],
     config: &Config,
@@ -729,10 +964,41 @@ async fn decrypt_zip(
     if symmetric_key.is_none() {
         println!("Decrypting via KAS rewrap (client_credentials)…");
         let token = fetch_access_token(config).await?;
-        let root = config.platform_root();
-        let kas_cfg = OpentdfConfiguration::for_kas_connect(&root);
-        let kas_client = KasClient::new(&kas_cfg, &token)?;
-        let plaintext = entry.decrypt_with_kas(&kas_client).await?;
+        let manifest = &entry.manifest;
+        let session_key_type = match session_key_type_from_env()? {
+            Some(t) => t,
+            None => KasClient::session_key_type_for(manifest),
+        };
+
+        // Each key access object goes to the KAS its `url` names, and only if
+        // that KAS is allowed: the access token must not go to a KAS a TDF
+        // merely names.
+        let allow = kas_allowlist(config, &token).await?;
+        let mut clients: std::collections::HashMap<String, KasClient> =
+            std::collections::HashMap::new();
+        for kao in &manifest.encryption_information.key_access {
+            let root = kas_connect_root(&kao.url);
+            if clients.contains_key(&root) {
+                continue;
+            }
+            if !allow.permits(&root) {
+                return Err(format!(
+                    "KAS {} is not registered with the platform (set XT_WITH_KAS_ALLOW_LIST to allow it)",
+                    kao.url
+                )
+                .into());
+            }
+            let kas_cfg = OpentdfConfiguration::for_kas_connect(&root);
+            clients.insert(root, KasClient::new(&kas_cfg, &token)?);
+        }
+
+        let key = opentdf::key_split::unwrap_split_payload_key(manifest, |index| {
+            let root = kas_connect_root(&manifest.encryption_information.key_access[index].url);
+            let client = &clients[&root];
+            client.rewrap_key_access_object(manifest, index, session_key_type)
+        })
+        .await?;
+        let plaintext = entry.decrypt_with_key(&key).map_err(|e| format!("{}", e))?;
         return Ok(plaintext);
     }
 
@@ -895,16 +1161,23 @@ fn supports(feature: &str) -> Result<bool, ()> {
         // from manifest.payload.url (opentdf/spec container rules).
         "spec-container" => Ok(true),
         // Encrypts to an ML-KEM-1024 KAS key (`mlkem-wrapped`) and decrypts
-        // `mlkem-wrapped` TDFs with an ML-KEM-1024 session key. Attribute-driven
-        // key selection (`autoconfigure`) is still unsupported.
+        // `mlkem-wrapped` TDFs with an ML-KEM-1024 session key.
         "mechanism-mlkem" => Ok(true),
+        // XT_WITH_ATTRIBUTES: keys come from the policy service's attribute key
+        // mappings (value > definition > namespace, then grants), split as the
+        // Go SDK splits them; decrypt rewraps each key access object at its KAS.
+        "autoconfigure" | "key_management" => Ok(true),
+        // XT_WITH_SESSION_KEY_ALGORITHM=mlkem:1024 (rsa:2048 too).
+        "session-key-mlkem" => Ok(true),
+        // New content is wrapped to ML-KEM-1024 only (CNSA 2.0), and session
+        // keys are ML-KEM-1024 only: no ML-KEM-768 for either.
+        "mlkem-768-encrypt" | "session-key-mlkem-768" => Ok(false),
 
         // Official catalog — unsupported until proven
         "assertions"
         | "assertion_verification"
         | "attribute_traversal"
         | "audit_logging"
-        | "autoconfigure"
         | "better-messages-2024"
         | "bulk_rewrap"
         | "dpop"
@@ -912,7 +1185,6 @@ fn supports(feature: &str) -> Result<bool, ()> {
         | "ecwrap"
         | "hexaflexible"
         | "kasallowlist"
-        | "key_management"
         | "mechanism-rsa-4096"
         | "mechanism-ec-curves-384-521"
         | "mechanism-xwing"

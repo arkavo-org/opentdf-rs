@@ -83,6 +83,13 @@ pub mod kas_discovery;
 #[cfg(feature = "kas-client")]
 pub mod kas_key;
 
+// Payload key splits across key access objects (XOR shares, `sid`)
+pub mod key_split;
+
+// Attribute-driven KAS key selection (policy service key mappings)
+#[cfg(feature = "kas-client")]
+pub mod autoconfigure;
+
 // JSON-RPC integration (ZTDF-JSON format)
 pub mod jsonrpc;
 
