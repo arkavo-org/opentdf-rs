@@ -227,6 +227,7 @@ pub struct TdfJsonBuilder {
     data: Vec<u8>,
     kas_url: Option<String>,
     kas_public_key_pem: Option<String>,
+    kas_key_id: Option<String>,
     policy: Option<Policy>,
     mime_type: Option<String>,
     include_created: bool,
@@ -270,6 +271,7 @@ impl TdfJson {
             data: data.to_vec(),
             kas_url: None,
             kas_public_key_pem: None,
+            kas_key_id: None,
             policy: None,
             mime_type: None,
             include_created: true,
@@ -385,16 +387,28 @@ impl TdfJsonBuilder {
         self
     }
 
-    /// Set the KAS public key PEM for EC key wrapping (required)
+    /// Set the KAS public key PEM used to wrap the payload key (required)
     ///
-    /// Uses EC (ECDH + HKDF + AES-GCM) key wrapping. This produces smaller
-    /// wrapped keys (~60 bytes vs 256 bytes for RSA-2048).
+    /// The key's SubjectPublicKeyInfo picks the wrap:
+    /// - ML-KEM-1024: `mlkem-wrapped` (TDF-JSON draft-01 §3.3.2), the CNSA 2.0
+    ///   path for new content. The wrapped key is a 1,638-byte DER envelope.
+    /// - EC P-256: legacy ECDH + HKDF + AES-GCM (`wrapped` with an
+    ///   ephemeral public key, about 60 bytes).
+    ///
+    /// ML-KEM-768 keys are refused: they are read-only under CNSA 2.0.
     ///
     /// This method is required - TDF-JSON documents cannot be created without
     /// a valid KAS public key for key wrapping.
     #[must_use]
     pub fn kas_public_key(mut self, pem: &str) -> Self {
         self.kas_public_key_pem = Some(pem.to_string());
+        self
+    }
+
+    /// Set the KAS key identifier (`kid`) written into the key access object.
+    #[must_use]
+    pub fn kas_key_id(mut self, kid: &str) -> Self {
+        self.kas_key_id = Some(kid.to_string());
         self
     }
 
@@ -450,16 +464,26 @@ impl TdfJsonBuilder {
         let kas_pem = self
             .kas_public_key_pem
             .ok_or(EncryptionError::KeyGenerationError)?;
-        let ec_result = opentdf_crypto::wrap_key_with_ec(&kas_pem, payload_key)
-            .map_err(|_| EncryptionError::KeyGenerationError)?;
-        let (wrapped_key, ephemeral_public_key) =
-            (ec_result.wrapped_key, Some(ec_result.ephemeral_public_key));
+        let (access_type, wrapped_key, ephemeral_public_key) =
+            if opentdf_crypto::is_mlkem_public_key_pem(&kas_pem) {
+                let wrapped = opentdf_crypto::wrap_key_with_mlkem(&kas_pem, payload_key)
+                    .map_err(|_| EncryptionError::KeyGenerationError)?;
+                ("mlkem-wrapped", wrapped, None)
+            } else {
+                let ec_result = opentdf_crypto::wrap_key_with_ec(&kas_pem, payload_key)
+                    .map_err(|_| EncryptionError::KeyGenerationError)?;
+                (
+                    "wrapped",
+                    ec_result.wrapped_key,
+                    Some(ec_result.ephemeral_public_key),
+                )
+            };
 
         // Create key access object
         let key_access = KeyAccess {
-            access_type: "wrapped".to_string(),
+            access_type: access_type.to_string(),
             url: kas_url,
-            kid: None,
+            kid: self.kas_key_id,
             sid: None,
             protocol: "kas".to_string(),
             wrapped_key,

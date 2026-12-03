@@ -162,12 +162,16 @@ pub use kas::{CallerKey, KasClient, KeyType};
 #[allow(deprecated)]
 pub use kas_key::{
     KasEcPublicKeyResponse, KasKeyError, KasPublicKeyResponse, fetch_kas_ec_public_key,
-    fetch_kas_ec_public_key_connect, fetch_kas_public_key, fetch_kas_public_key_connect,
-    validate_ec_public_key_pem, validate_rsa_public_key_pem,
+    fetch_kas_ec_public_key_connect, fetch_kas_mlkem_public_key_connect, fetch_kas_public_key,
+    fetch_kas_public_key_connect, validate_ec_public_key_pem, validate_rsa_public_key_pem,
 };
 
 #[cfg(feature = "kas-client")]
 pub use opentdf_crypto::{EcdhKem, OaepHash, RsaOaepKem, wrap_key_with_rsa_oaep};
+
+// ML-KEM direct key wrap (`mlkem-wrapped`, CNSA 2.0 at ML-KEM-1024)
+#[cfg(feature = "kas-client")]
+pub use opentdf_crypto::{is_mlkem_public_key_pem, wrap_key_with_mlkem};
 
 // TDF-JSON types (spec-compliant)
 pub use jsonrpc::{JsonPayload, TdfJson, TdfJsonManifest};

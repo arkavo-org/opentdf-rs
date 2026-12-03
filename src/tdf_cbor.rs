@@ -104,10 +104,11 @@ pub mod enums {
     // Encryption type: 0=split
     pub const ENCRYPTION_TYPE_SPLIT: u64 = 0;
 
-    // Key access type: 0=wrapped, 1=remote
+    // Key access type: 0=wrapped, 1=remote, 2=mlkem-wrapped (TDF-CBOR draft-01)
     pub const KEY_ACCESS_TYPE_WRAPPED: u64 = 0;
     #[allow(dead_code)]
     pub const KEY_ACCESS_TYPE_REMOTE: u64 = 1;
+    pub const KEY_ACCESS_TYPE_MLKEM_WRAPPED: u64 = 2;
 
     // Key protocol: 0=kas
     pub const KEY_PROTOCOL_KAS: u64 = 0;
@@ -339,6 +340,7 @@ pub struct TdfCborBuilder {
     data: Vec<u8>,
     kas_url: Option<String>,
     kas_public_key_pem: Option<String>,
+    kas_key_id: Option<String>,
     policy: Option<Policy>,
     mime_type: Option<String>,
     include_created: bool,
@@ -354,6 +356,7 @@ impl TdfCbor {
             data: data.to_vec(),
             kas_url: None,
             kas_public_key_pem: None,
+            kas_key_id: None,
             policy: None,
             mime_type: None,
             include_created: true,
@@ -719,11 +722,18 @@ impl TdfCbor {
     fn encode_key_access_to_cbor(&self, ka: &KeyAccess) -> Result<ciborium::Value, TdfCborError> {
         use ciborium::Value;
 
-        // Key access type enum: "wrapped" -> 0, "remote" -> 1
+        // Key access type enum: "wrapped" -> 0, "remote" -> 1, "mlkem-wrapped" -> 2.
+        // Any other type has no enum value; writing it as 0 would tell the
+        // KAS to unwrap it the wrong way, so it is an error.
         let ka_type_enum = match ka.access_type.as_str() {
             "wrapped" => enums::KEY_ACCESS_TYPE_WRAPPED,
             "remote" => enums::KEY_ACCESS_TYPE_REMOTE,
-            _ => enums::KEY_ACCESS_TYPE_WRAPPED,
+            "mlkem-wrapped" => enums::KEY_ACCESS_TYPE_MLKEM_WRAPPED,
+            other => {
+                return Err(TdfCborError::EncodingError(format!(
+                    "key access type {other:?} has no TDF-CBOR value"
+                )));
+            }
         };
 
         // Protocol enum: "kas" -> 0
@@ -1119,7 +1129,12 @@ impl TdfCbor {
                         access_type = match Self::int_to_u64(i)? {
                             enums::KEY_ACCESS_TYPE_WRAPPED => "wrapped".to_string(),
                             enums::KEY_ACCESS_TYPE_REMOTE => "remote".to_string(),
-                            _ => "wrapped".to_string(),
+                            enums::KEY_ACCESS_TYPE_MLKEM_WRAPPED => "mlkem-wrapped".to_string(),
+                            other => {
+                                return Err(TdfCborError::DecodingError(format!(
+                                    "unknown key access type {other}"
+                                )));
+                            }
                         };
                     }
                 }
@@ -1503,16 +1518,28 @@ impl TdfCborBuilder {
         self
     }
 
-    /// Set the KAS public key PEM for EC key wrapping (required)
+    /// Set the KAS public key PEM used to wrap the payload key (required)
     ///
-    /// Uses EC (ECDH + HKDF + AES-GCM) key wrapping. This produces smaller
-    /// wrapped keys (~60 bytes vs 256 bytes for RSA-2048).
+    /// The key's SubjectPublicKeyInfo picks the wrap:
+    /// - ML-KEM-1024: `mlkem-wrapped` (TDF-CBOR draft-01 §4.4), the CNSA 2.0
+    ///   path for new content. The wrapped key is a 1,638-byte DER envelope.
+    /// - EC P-256: legacy ECDH + HKDF + AES-GCM (`wrapped` with an
+    ///   ephemeral public key, about 60 bytes).
+    ///
+    /// ML-KEM-768 keys are refused: they are read-only under CNSA 2.0.
     ///
     /// This method is required - TDF-CBOR documents cannot be created without
     /// a valid KAS public key for key wrapping.
     #[must_use]
     pub fn kas_public_key(mut self, pem: &str) -> Self {
         self.kas_public_key_pem = Some(pem.to_string());
+        self
+    }
+
+    /// Set the KAS key identifier (`kid`) written into the key access object.
+    #[must_use]
+    pub fn kas_key_id(mut self, kid: &str) -> Self {
+        self.kas_key_id = Some(kid.to_string());
         self
     }
 
@@ -1572,16 +1599,26 @@ impl TdfCborBuilder {
         let kas_pem = self
             .kas_public_key_pem
             .ok_or_else(|| TdfCborError::MissingField("kas_public_key".to_string()))?;
-        let ec_result = opentdf_crypto::wrap_key_with_ec(&kas_pem, payload_key)
-            .map_err(|e| TdfCborError::EncodingError(format!("EC wrap failed: {:?}", e)))?;
-        let (wrapped_key, ephemeral_public_key) =
-            (ec_result.wrapped_key, Some(ec_result.ephemeral_public_key));
+        let (access_type, wrapped_key, ephemeral_public_key) =
+            if opentdf_crypto::is_mlkem_public_key_pem(&kas_pem) {
+                let wrapped = opentdf_crypto::wrap_key_with_mlkem(&kas_pem, payload_key)
+                    .map_err(|e| TdfCborError::EncodingError(format!("ML-KEM wrap failed: {e}")))?;
+                ("mlkem-wrapped", wrapped, None)
+            } else {
+                let ec_result = opentdf_crypto::wrap_key_with_ec(&kas_pem, payload_key)
+                    .map_err(|e| TdfCborError::EncodingError(format!("EC wrap failed: {:?}", e)))?;
+                (
+                    "wrapped",
+                    ec_result.wrapped_key,
+                    Some(ec_result.ephemeral_public_key),
+                )
+            };
 
         // Create key access object
         let key_access = KeyAccess {
-            access_type: "wrapped".to_string(),
+            access_type: access_type.to_string(),
             url: kas_url,
-            kid: None,
+            kid: self.kas_key_id,
             sid: None,
             protocol: "kas".to_string(),
             wrapped_key,
@@ -1714,6 +1751,57 @@ mod tests {
             .expect("Failed to encode public key");
 
         (private_pem, public_pem)
+    }
+
+    #[cfg(feature = "kas-client")]
+    #[test]
+    fn key_access_type_enum_covers_mlkem_and_refuses_unknown_types() {
+        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
+        let (_private_pem, public_pem) = generate_test_ec_key_pair();
+        let container = TdfCbor::encrypt(b"x")
+            .kas_url(&test_kas_url())
+            .kas_public_key(&public_pem)
+            .policy(policy)
+            .build()
+            .unwrap();
+        let mut ka = container.manifest.encryption_information.key_access[0].clone();
+
+        // mlkem-wrapped is enum 2 and decodes back to the same string.
+        ka.access_type = "mlkem-wrapped".to_string();
+        let encoded = container.encode_key_access_to_cbor(&ka).unwrap();
+        let ciborium::Value::Map(entries) = &encoded else {
+            panic!("key access is a map")
+        };
+        let type_value = entries
+            .iter()
+            .find(|(k, _)| *k == ciborium::Value::Integer(key_access_key::TYPE.into()))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_eq!(
+            type_value,
+            ciborium::Value::Integer(enums::KEY_ACCESS_TYPE_MLKEM_WRAPPED.into())
+        );
+        assert_eq!(
+            TdfCbor::decode_key_access(encoded.clone())
+                .unwrap()
+                .access_type,
+            "mlkem-wrapped"
+        );
+
+        // A type with no enum value is an encode error, not a silent 0 ("wrapped").
+        ka.access_type = "hybrid-wrapped".to_string();
+        assert!(container.encode_key_access_to_cbor(&ka).is_err());
+
+        // An unknown enum value is a decode error, not a silent "wrapped".
+        let ciborium::Value::Map(mut entries) = encoded else {
+            unreachable!()
+        };
+        for (k, v) in entries.iter_mut() {
+            if *k == ciborium::Value::Integer(key_access_key::TYPE.into()) {
+                *v = ciborium::Value::Integer(7.into());
+            }
+        }
+        assert!(TdfCbor::decode_key_access(ciborium::Value::Map(entries)).is_err());
     }
 
     #[test]

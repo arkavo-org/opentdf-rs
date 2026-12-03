@@ -7,14 +7,16 @@
 //!
 //! # Security Design
 //!
-//! - **ML-KEM wrapping (`MlKemWrapper`)**:
-//!   1. Encapsulates a 32-byte shared secret against the recipient's FIPS 203
-//!      ML-KEM encapsulation key (`ML-KEM-512`, `ML-KEM-768`, or `ML-KEM-1024`).
-//!   2. Derives a 256-bit key-encryption key (KEK) via HKDF-SHA256 with a
-//!      domain-separated salt (`OpenTDF-ML-KEM-v1`) and parameter-set label.
-//!   3. Wraps the payload key with AES-256-GCM using a fresh 96-bit random nonce
-//!      and AAD binding both the parameter-set label and the ML-KEM ciphertext.
-//!   4. Outputs `ml_kem_ciphertext || nonce (12 bytes) || aes_gcm_ciphertext_and_tag`.
+//! - **ML-KEM wrapping (`MlKemWrapper`)**: the OpenTDF platform's
+//!   `mlkem-wrapped` direct key wrap (see [`super::mlkem`]):
+//!   1. Encapsulates against the recipient's FIPS 203 ML-KEM encapsulation
+//!      key, giving a 32-byte shared secret `K` and ciphertext `c`.
+//!   2. Encrypts the payload key with AES-256-GCM keyed directly by `K`
+//!      (fresh 96-bit random nonce, empty AAD; no KDF, as FIPS 203 makes `K`
+//!      uniformly random and fresh per encapsulation).
+//!   3. Outputs the DER `MLKEMWrappedKey ::= SEQUENCE { mlkemCiphertext [0]
+//!      IMPLICIT OCTET STRING, encryptedDEK [1] IMPLICIT OCTET STRING }`,
+//!      where `encryptedDEK = nonce (12) || ciphertext || tag (16)`.
 //!
 //! - **Hybrid wrapping (`HybridKem`)**:
 //!   Uses 2-of-2 XOR secret splitting so the wrapped key remains confidential
@@ -48,7 +50,7 @@ pub enum MlKemLevel {
     /// - Shared secret: 32 bytes
     Kem512,
 
-    /// ML-KEM-768: 192-bit security (Category 3) - Recommended
+    /// ML-KEM-768: 192-bit security (Category 3)
     ///
     /// - Public key: 1184 bytes
     /// - Private key: 2400 bytes
@@ -56,7 +58,8 @@ pub enum MlKemLevel {
     /// - Shared secret: 32 bytes
     Kem768,
 
-    /// ML-KEM-1024: 256-bit security (Category 5)
+    /// ML-KEM-1024: 256-bit security (Category 5). The CNSA 2.0 parameter set
+    /// and the [`MlKemWrapper`] default.
     ///
     /// - Public key: 1568 bytes
     /// - Private key: 3168 bytes
@@ -92,21 +95,13 @@ impl MlKemLevel {
             MlKemLevel::Kem1024 => 1568,
         }
     }
-
-    /// Domain separation label for HKDF info and AES-GCM AAD.
-    pub const fn domain_label(self) -> &'static [u8] {
-        match self {
-            MlKemLevel::Kem512 => b"OpenTDF-ML-KEM-512",
-            MlKemLevel::Kem768 => b"OpenTDF-ML-KEM-768",
-            MlKemLevel::Kem1024 => b"OpenTDF-ML-KEM-1024",
-        }
-    }
 }
 
 /// ML-KEM (Module Lattice-based KEM, FIPS 203) wrapper.
 ///
 /// When the `aws-lc-provider` feature is enabled, this uses AWS-LC's FIPS 203
-/// ML-KEM implementation combined with HKDF-SHA256 and AES-256-GCM key wrapping.
+/// ML-KEM implementation and the OpenTDF platform's `mlkem-wrapped` direct
+/// key wrap: the wrapped key is the DER [`super::mlkem::MlKemEnvelope`].
 /// Without `aws-lc-provider` (e.g., WASM builds), `wrap` and `unwrap` return
 /// `KemError::UnsupportedAlgorithm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,9 +118,10 @@ impl MlKemWrapper {
 }
 
 impl Default for MlKemWrapper {
+    /// ML-KEM-1024 (CNSA 2.0).
     fn default() -> Self {
         MlKemWrapper {
-            security_level: MlKemLevel::Kem768, // 192-bit security recommended
+            security_level: MlKemLevel::Kem1024,
         }
     }
 }
@@ -133,27 +129,15 @@ impl Default for MlKemWrapper {
 #[cfg(feature = "aws-lc-provider")]
 mod aws_lc_ml_kem {
     use super::*;
-    use aes_gcm::{
-        Aes256Gcm, KeyInit, Nonce,
-        aead::{Aead, Payload},
+    use crate::kem::mlkem::{
+        MlKemEnvelope, mlkem_public_key_from_pem, open_dek_with_shared_secret,
+        seal_dek_with_shared_secret,
     };
-    use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
     use aws_lc_rs::kem::{
         Algorithm, AlgorithmId, Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_512,
         ML_KEM_768, ML_KEM_1024,
     };
-
-    const HKDF_SALT: &[u8] = b"OpenTDF-ML-KEM-v1";
-    const NONCE_LEN: usize = 12;
-    const GCM_TAG_LEN: usize = 16;
-
-    struct Aes256KeyType;
-
-    impl KeyType for Aes256KeyType {
-        fn len(&self) -> usize {
-            32
-        }
-    }
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
     fn algorithm_for(level: MlKemLevel) -> &'static Algorithm<AlgorithmId> {
         match level {
@@ -163,51 +147,18 @@ mod aws_lc_ml_kem {
         }
     }
 
-    fn derive_wrapping_key(
-        shared_secret: &[u8],
-        level: MlKemLevel,
-    ) -> Result<Zeroizing<[u8; 32]>, KemError> {
-        let salt = Salt::new(HKDF_SHA256, HKDF_SALT);
-        let prk = salt.extract(shared_secret);
-        let info = [level.domain_label()];
-        let okm = prk
-            .expand(&info, Aes256KeyType)
-            .map_err(|_| KemError::KeyDerivationFailed)?;
-        let mut kek = Zeroizing::new([0u8; 32]);
-        okm.fill(kek.as_mut())
-            .map_err(|_| KemError::KeyDerivationFailed)?;
-        Ok(kek)
-    }
-
-    fn build_aad(level: MlKemLevel, ml_kem_ciphertext: &[u8]) -> Vec<u8> {
-        let label = level.domain_label();
-        let mut aad = Vec::with_capacity(label.len() + ml_kem_ciphertext.len());
-        aad.extend_from_slice(label);
-        aad.extend_from_slice(ml_kem_ciphertext);
-        aad
-    }
-
     impl MlKemWrapper {
         /// Generate a fresh FIPS 203 ML-KEM keypair.
         ///
         /// Returns `(encapsulation_key_bytes, decapsulation_key_bytes)` where
-        /// the decapsulation key is wrapped in `Zeroizing` so secret key material
-        /// is wiped on drop.
+        /// the decapsulation key is the FIPS 203 expanded form (3,168 bytes for
+        /// ML-KEM-1024), wrapped in `Zeroizing` so it is wiped on drop.
         pub fn generate_keypair(&self) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), KemError> {
             let alg = algorithm_for(self.security_level);
             let decapsulation_key = DecapsulationKey::generate(alg).map_err(|_| {
                 KemError::WrapError("Failed to generate ML-KEM keypair".to_string())
             })?;
-            let encapsulation_key = decapsulation_key.encapsulation_key().map_err(|_| {
-                KemError::WrapError("Failed to derive ML-KEM encapsulation key".to_string())
-            })?;
-            let pub_bytes = encapsulation_key
-                .key_bytes()
-                .map_err(|_| {
-                    KemError::WrapError("Failed to serialize ML-KEM public key".to_string())
-                })?
-                .as_ref()
-                .to_vec();
+            let pub_bytes = Self::encapsulation_key_bytes(&decapsulation_key)?;
             let priv_bytes = Zeroizing::new(
                 decapsulation_key
                     .key_bytes()
@@ -219,12 +170,82 @@ mod aws_lc_ml_kem {
             );
             Ok((pub_bytes, priv_bytes))
         }
+
+        /// Derive the encapsulation (public) key from an expanded decapsulation
+        /// (private) key.
+        ///
+        /// FIPS 203 lays the expanded key out as `dk_PKE || ek || H(ek) || z`
+        /// (§7.1). aws-lc-rs cannot re-derive `ek` from a key loaded from raw
+        /// bytes, so `ek` is read from its slot and checked against the
+        /// stored `H(ek)` (the FIPS 203 §7.3 hash check), and the key is also
+        /// loaded once so a malformed key is refused here.
+        pub fn public_key_from_private(&self, private_key: &[u8]) -> Result<Vec<u8>, KemError> {
+            self.decapsulation_key(private_key)?;
+            let ek_len = self.security_level.public_key_size();
+            let ek_start = ek_len - 32; // dk_PKE is 384k bytes, ek is 384k + 32
+            let hash_start = ek_start + ek_len;
+            let ek = &private_key[ek_start..hash_start];
+            let stored_hash = &private_key[hash_start..hash_start + 32];
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA3_256, ek);
+            if hash.as_ref() != stored_hash {
+                return Err(KemError::InvalidKey(
+                    "ML-KEM private key failed the FIPS 203 hash check".to_string(),
+                ));
+            }
+            Ok(ek.to_vec())
+        }
+
+        /// Decapsulate an ML-KEM ciphertext, returning the 32-byte shared secret.
+        pub fn decapsulate(
+            &self,
+            ciphertext: &[u8],
+            private_key: &[u8],
+        ) -> Result<Zeroizing<Vec<u8>>, KemError> {
+            if ciphertext.len() != self.security_level.ciphertext_size() {
+                return Err(KemError::UnwrapError(format!(
+                    "invalid {:?} ciphertext size: got {} bytes, want {}",
+                    self.security_level,
+                    ciphertext.len(),
+                    self.security_level.ciphertext_size()
+                )));
+            }
+            let decap_key = self.decapsulation_key(private_key)?;
+            let shared_secret = decap_key
+                .decapsulate(Ciphertext::from(ciphertext))
+                .map_err(|_| KemError::UnwrapError("ML-KEM decapsulation failed".to_string()))?;
+            Ok(Zeroizing::new(shared_secret.as_ref().to_vec()))
+        }
+
+        fn decapsulation_key(&self, private_key: &[u8]) -> Result<DecapsulationKey, KemError> {
+            DecapsulationKey::new(algorithm_for(self.security_level), private_key).map_err(|e| {
+                KemError::InvalidKey(format!(
+                    "Invalid {:?} decapsulation key (expected {} bytes, got {}): {:?}",
+                    self.security_level,
+                    self.security_level.private_key_size(),
+                    private_key.len(),
+                    e
+                ))
+            })
+        }
+
+        fn encapsulation_key_bytes(decap_key: &DecapsulationKey) -> Result<Vec<u8>, KemError> {
+            let encapsulation_key = decap_key.encapsulation_key().map_err(|_| {
+                KemError::WrapError("Failed to derive ML-KEM encapsulation key".to_string())
+            })?;
+            Ok(encapsulation_key
+                .key_bytes()
+                .map_err(|_| {
+                    KemError::WrapError("Failed to serialize ML-KEM public key".to_string())
+                })?
+                .as_ref()
+                .to_vec())
+        }
     }
 
     impl KeyEncapsulation for MlKemWrapper {
         type PublicKey = Vec<u8>; // Raw FIPS 203 ML-KEM encapsulation key bytes
-        type PrivateKey = Vec<u8>; // Raw FIPS 203 ML-KEM decapsulation key bytes
-        type WrappedKey = Vec<u8>; // ML-KEM ciphertext || 12-byte nonce || AES-256-GCM ciphertext+tag
+        type PrivateKey = Vec<u8>; // FIPS 203 expanded ML-KEM decapsulation key bytes
+        type WrappedKey = Vec<u8>; // DER MLKEMWrappedKey envelope
 
         fn wrap(&self, key: &[u8], public_key: &Self::PublicKey) -> Result<Vec<u8>, KemError> {
             if key.is_empty() {
@@ -246,32 +267,12 @@ mod aws_lc_ml_kem {
                 .encapsulate()
                 .map_err(|_| KemError::WrapError("ML-KEM encapsulation failed".to_string()))?;
 
-            let kek = derive_wrapping_key(shared_secret.as_ref(), self.security_level)?;
-
-            let rng = aws_lc_rs::rand::SystemRandom::new();
-            let nonce_bytes: [u8; NONCE_LEN] = aws_lc_rs::rand::generate(&rng)
-                .map_err(|_| KemError::WrapError("Failed to generate random nonce".to_string()))?
-                .expose();
-
-            let cipher = Aes256Gcm::new_from_slice(kek.as_ref())
-                .map_err(|_| KemError::KeyDerivationFailed)?;
-            let aad = build_aad(self.security_level, ciphertext.as_ref());
-            let encrypted_key = cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce_bytes),
-                    Payload {
-                        msg: key,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| KemError::WrapError("AES-256-GCM key wrapping failed".to_string()))?;
-
-            let ct_bytes = ciphertext.as_ref();
-            let mut out = Vec::with_capacity(ct_bytes.len() + NONCE_LEN + encrypted_key.len());
-            out.extend_from_slice(ct_bytes);
-            out.extend_from_slice(&nonce_bytes);
-            out.extend_from_slice(&encrypted_key);
-            Ok(out)
+            let encrypted_dek = seal_dek_with_shared_secret(shared_secret.as_ref(), key)?;
+            Ok(MlKemEnvelope {
+                ciphertext: ciphertext.as_ref().to_vec(),
+                encrypted_dek,
+            }
+            .to_der())
         }
 
         fn unwrap(
@@ -279,56 +280,46 @@ mod aws_lc_ml_kem {
             wrapped: &Self::WrappedKey,
             private_key: &Self::PrivateKey,
         ) -> Result<Vec<u8>, KemError> {
-            let ct_len = self.security_level.ciphertext_size();
-            let min_len = ct_len + NONCE_LEN + GCM_TAG_LEN + 1;
-            if wrapped.len() < min_len {
-                return Err(KemError::UnwrapError(format!(
-                    "Wrapped key too short for {:?}: got {} bytes, need at least {}",
-                    self.security_level,
-                    wrapped.len(),
-                    min_len
-                )));
-            }
-
-            let alg = algorithm_for(self.security_level);
-            let decap_key = DecapsulationKey::new(alg, private_key).map_err(|e| {
-                KemError::InvalidKey(format!(
-                    "Invalid {:?} decapsulation key (expected {} bytes, got {}): {:?}",
-                    self.security_level,
-                    self.security_level.private_key_size(),
-                    private_key.len(),
-                    e
-                ))
-            })?;
-
-            let (ct_bytes, rest) = wrapped.split_at(ct_len);
-            let (nonce_bytes, encrypted_key) = rest.split_at(NONCE_LEN);
-
-            let shared_secret = decap_key
-                .decapsulate(Ciphertext::from(ct_bytes))
-                .map_err(|_| KemError::UnwrapError("ML-KEM decapsulation failed".to_string()))?;
-
-            let kek = derive_wrapping_key(shared_secret.as_ref(), self.security_level)?;
-            let cipher = Aes256Gcm::new_from_slice(kek.as_ref())
-                .map_err(|_| KemError::KeyDerivationFailed)?;
-            let aad = build_aad(self.security_level, ct_bytes);
-
-            cipher
-                .decrypt(
-                    Nonce::from_slice(nonce_bytes),
-                    Payload {
-                        msg: encrypted_key,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| {
-                    KemError::UnwrapError(
-                        "ML-KEM key unwrap failed (authentication tag mismatch)".to_string(),
-                    )
-                })
+            let env = MlKemEnvelope::from_der_for_level(wrapped, self.security_level)
+                .map_err(|e| KemError::UnwrapError(e.to_string()))?;
+            let shared_secret = self.decapsulate(&env.ciphertext, private_key)?;
+            let dek = open_dek_with_shared_secret(&shared_secret, &env.encrypted_dek)?;
+            Ok(dek.to_vec())
         }
     }
+
+    /// Wrap a payload key for a KAS ML-KEM public key, returning the
+    /// base64 `wrappedKey` for an `mlkem-wrapped` key access object.
+    ///
+    /// Only ML-KEM-1024 keys are accepted: `mlkem:768` is readable but not
+    /// writable under CNSA 2.0 (TDF-JSON draft-01 §3.3). Use
+    /// [`MlKemWrapper`] directly for other parameter sets.
+    pub fn wrap_key_with_mlkem(public_key_pem: &str, key: &[u8]) -> Result<String, KemError> {
+        let (level, raw) = mlkem_public_key_from_pem(public_key_pem)?;
+        if level != MlKemLevel::Kem1024 {
+            return Err(KemError::UnsupportedAlgorithm(format!(
+                "{level:?} keys are read-only; new content is wrapped to ML-KEM-1024 (CNSA 2.0)"
+            )));
+        }
+        let der = MlKemWrapper::new(level).wrap(key, &raw)?;
+        Ok(BASE64.encode(der))
+    }
+
+    /// Unwrap the base64 `wrappedKey` of an `mlkem-wrapped` key access object
+    /// with an expanded ML-KEM decapsulation key.
+    pub fn unwrap_key_with_mlkem(
+        wrapped_key_b64: &str,
+        level: MlKemLevel,
+        private_key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, KemError> {
+        let env = MlKemEnvelope::from_base64_for_level(wrapped_key_b64, level)?;
+        let shared_secret = MlKemWrapper::new(level).decapsulate(&env.ciphertext, private_key)?;
+        open_dek_with_shared_secret(&shared_secret, &env.encrypted_dek)
+    }
 }
+
+#[cfg(feature = "aws-lc-provider")]
+pub use aws_lc_ml_kem::{unwrap_key_with_mlkem, wrap_key_with_mlkem};
 
 #[cfg(not(feature = "aws-lc-provider"))]
 impl KeyEncapsulation for MlKemWrapper {
@@ -589,7 +580,7 @@ mod tests {
         assert_eq!(MlKemLevel::Kem1024.ciphertext_size(), 1568);
 
         let kem = MlKemWrapper::default();
-        assert_eq!(kem.security_level, MlKemLevel::Kem768);
+        assert_eq!(kem.security_level, MlKemLevel::Kem1024);
     }
 
     #[cfg(not(feature = "aws-lc-provider"))]
@@ -597,7 +588,7 @@ mod tests {
     fn test_ml_kem_requires_aws_lc_provider() {
         let kem = MlKemWrapper::default();
         let key = b"test_key_32_bytes_long_for_aes!!";
-        let pubkey = vec![0u8; 1184];
+        let pubkey = vec![0u8; 1568];
 
         let result = kem.wrap(key, &pubkey);
         assert!(matches!(result, Err(KemError::UnsupportedAlgorithm(_))));
@@ -617,10 +608,28 @@ mod tests {
                 assert_eq!(priv_key.len(), level.private_key_size());
 
                 let wrapped = kem.wrap(&key, &pub_key).expect("wrap");
-                assert_eq!(wrapped.len(), level.ciphertext_size() + 12 + key.len() + 16);
+                let env = crate::kem::mlkem::MlKemEnvelope::from_der(&wrapped).expect("DER");
+                assert_eq!(env.ciphertext.len(), level.ciphertext_size());
+                assert_eq!(env.encrypted_dek.len(), 12 + key.len() + 16);
+                assert_eq!(env.to_der(), wrapped);
 
                 let unwrapped = kem.unwrap(&wrapped, &priv_key).expect("unwrap");
                 assert_eq!(unwrapped, key);
+            }
+        }
+
+        #[test]
+        fn test_public_key_from_private_all_levels() {
+            for level in [MlKemLevel::Kem512, MlKemLevel::Kem768, MlKemLevel::Kem1024] {
+                let kem = MlKemWrapper::new(level);
+                let (pub_key, priv_key) = kem.generate_keypair().expect("keygen");
+                assert_eq!(kem.public_key_from_private(&priv_key).unwrap(), pub_key);
+
+                // A key whose H(ek) does not match fails the FIPS 203 hash check.
+                let mut bad = priv_key.to_vec();
+                let ek_start = level.public_key_size() - 32;
+                bad[ek_start] ^= 1;
+                assert!(kem.public_key_from_private(&bad).is_err());
             }
         }
 
@@ -639,8 +648,8 @@ mod tests {
                 Err(KemError::UnwrapError(_))
             ));
 
-            // Tamper with ML-KEM ciphertext, nonce, and AES-GCM ciphertext/tag
-            for idx in [0, 500, 1088, wrapped.len() - 1] {
+            // Tamper with the DER header, ML-KEM ciphertext, nonce, and AES-GCM ciphertext/tag
+            for idx in [0, 500, 1093, 1100, wrapped.len() - 1] {
                 let mut tampered = wrapped.clone();
                 tampered[idx] ^= 0x01;
                 assert!(

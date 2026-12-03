@@ -64,9 +64,10 @@ jobs:
             return "$status"
           }
 
-          # Dependency order: protocol, kas (independent), crypto, opentdf, wasm
+          # Dependency order: protocol, crypto, kas (optional dep on crypto for
+          # its `mlkem` feature), opentdf, wasm
           publish_pkg opentdf-protocol
-          publish_pkg opentdf-kas
           publish_pkg opentdf-crypto
+          publish_pkg opentdf-kas
           publish_pkg opentdf
           publish_pkg opentdf-wasm

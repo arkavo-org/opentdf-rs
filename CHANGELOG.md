@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-03
+
+ML-KEM-1024 content keys (CNSA 2.0), in the OpenTDF platform's `mlkem-wrapped` format.
+
+### Added
+
+- **`mlkem-wrapped` key access objects.** `Tdf::encrypt`, `Tdf::encrypt_file`, `TdfJson::encrypt` and `TdfCbor::encrypt` wrap the payload key with ML-KEM when `kas_public_key` is an ML-KEM `SubjectPublicKeyInfo` PEM (OID `id-alg-ml-kem-1024`), writing `type: "mlkem-wrapped"` and no ephemeral key. RSA (ZIP) and EC (JSON, CBOR) keys keep their existing wraps.
+- `kas_key_id` on the ZIP, JSON and CBOR encrypt builders, written as the key access object's `kid`.
+- `KasClient::rewrap_standard_tdf` asks for an ML-KEM-1024 session key (`KeyType::MlKem1024`) when any key access object is `mlkem-wrapped`, and opens the `entityWrappedKey` envelope the KAS returns (empty `sessionPublicKey`).
+- `opentdf_crypto::kem::mlkem`: the `MLKEMWrappedKey` DER envelope (`MlKemEnvelope`), ML-KEM `SubjectPublicKeyInfo` PEM/DER encoding, and `wrap_key_with_mlkem` / `unwrap_key_with_mlkem`; re-exported from `opentdf` (`kas-client`) as `wrap_key_with_mlkem` and `is_mlkem_public_key_pem`.
+- `fetch_kas_mlkem_public_key_connect`: fetches the KAS `mlkem:1024` key and refuses anything else, so a KAS cannot downgrade the wrap.
+- `opentdf-kas` `mlkem` feature: `KasMlKemKeypair`, `mlkem_unwrap`, `mlkem_unwrap_with_decapsulate` (the private key stays in an HSM or KMS, for example AWS KMS `ML_KEM_1024` `Decapsulate`), `mlkem_unwrap_with_policy_binding` and `mlkem_rewrap_for_client`.
+- `opentdf_protocol::key_access_type::MLKEM_WRAPPED`, `KeyAccess::new_mlkem_wrapped` / `is_mlkem_wrapped`, and `kas::algorithm::{MLKEM_768, MLKEM_1024}`.
+- TDF-CBOR key access type enum value `2` = `mlkem-wrapped`.
+- Interop vectors with `github.com/opentdf/platform/lib/ocrypto` v0.14.0, unwrapped in both directions (`tests/mlkem_interop.rs`, `tests/interop/opentdf_platform_mlkem_vectors_test.go`), and an encrypt, KAS rewrap, decrypt test (`tests/mlkem_kas_roundtrip.rs`).
+- `xtest_cli` reports `mechanism-mlkem`, wraps to an ML-KEM KAS key given as `TDF_KAS_PUBLIC_KEY_PATH`, and fetches the KAS `mlkem:1024` key with `XT_WITH_MLKEM=true`. `autoconfigure` and `key_management` stay unsupported.
+
+### Changed
+
+- **Breaking:** `MlKemWrapper` now writes and reads the platform's `mlkem-wrapped` format: the ML-KEM shared secret keys AES-256-GCM directly (no HKDF, empty AAD) and the output is the DER `MLKEMWrappedKey` envelope. Keys wrapped by 0.21 to 0.23 (`ciphertext || nonce || ciphertext+tag` with HKDF and a parameter-set AAD) no longer unwrap; no TDF writer in this crate produced them. `HybridKem`, which composes `MlKemWrapper`, changes with it. `MlKemLevel::domain_label` is removed.
+- **Breaking:** `MlKemWrapper::default()` is ML-KEM-1024 (was ML-KEM-768).
+- **Breaking:** `kas::KeyType` and `kas::EphemeralKeyPair` gain ML-KEM variants.
+- **Breaking:** TDF-CBOR refuses a key access type with no enum value on encode, and an unknown enum value on decode. Both used to fall back to `wrapped` (0), which tells a KAS to unwrap the key the wrong way.
+- `opentdf-kas`: `verify_standard_policy_binding` moves to `policy_binding` and no longer needs the `rsa` feature.
+- crates.io publish order is now protocol, crypto, kas, since `opentdf-kas` depends on `opentdf-crypto` for `mlkem`.
+
+### Fixed
+
+- `MlKemWrapper::public_key_from_private` failed for every key loaded from bytes, because aws-lc-rs cannot derive the encapsulation key from a raw decapsulation key. It now reads `ek` from the FIPS 203 expanded key and checks it against the stored `H(ek)`.
+
+### Known gaps
+
+- Private keys are the FIPS 203 expanded form (3,168 bytes for ML-KEM-1024). The platform's PKCS#8 seed form (64 bytes) cannot be imported until aws-lc-rs exposes seed import.
+
 ## [0.23.0] — 2026-12-03
 
 ### Changed

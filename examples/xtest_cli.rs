@@ -319,8 +319,15 @@ async fn encrypt_zip(
         let root = config.platform_root();
         let kas_pk_url = format!("{}/kas.AccessService/PublicKey", root);
         println!("Fetching KAS public key from {}", kas_pk_url);
-        let kas_key_response =
-            opentdf::kas_key::fetch_kas_public_key_connect(&kas_pk_url, &http_client).await?;
+        // XT_WITH_MLKEM=true (local switch, like XT_WITH_ECWRAP) asks the KAS
+        // for its ML-KEM-1024 key (mlkem:1024).
+        let kas_key_response = if std::env::var("XT_WITH_MLKEM")
+            .is_ok_and(|v| v == "true" || v == "1")
+        {
+            opentdf::kas_key::fetch_kas_mlkem_public_key_connect(&kas_pk_url, &http_client).await?
+        } else {
+            opentdf::kas_key::fetch_kas_public_key_connect(&kas_pk_url, &http_client).await?
+        };
         println!("  kid={}", kas_key_response.kid);
         (kas_key_response.public_key, Some(kas_key_response.kid))
     };
@@ -333,8 +340,14 @@ async fn encrypt_zip(
     let segment_size = 2 * 1024 * 1024; // 2MB segments
     let segmented = tdf_encryption.encrypt_with_segments(plaintext, segment_size)?;
 
-    // RSA-OAEP wrap payload key with KAS public key (go default ztdf)
-    let wrapped_key = wrap_key_with_rsa_oaep(tdf_encryption.payload_key(), &public_key_pem)?;
+    // Wrap the payload key: ML-KEM-1024 KAS key -> `mlkem-wrapped`,
+    // otherwise RSA-OAEP (go default ztdf)
+    let mlkem = opentdf::is_mlkem_public_key_pem(&public_key_pem);
+    let wrapped_key = if mlkem {
+        opentdf::wrap_key_with_mlkem(&public_key_pem, tdf_encryption.payload_key())?
+    } else {
+        wrap_key_with_rsa_oaep(tdf_encryption.payload_key(), &public_key_pem)?
+    };
 
     // Build manifest.
     // Do not set payload.tdf_spec_version: go/Swift omit it; otdf-python's strict
@@ -353,6 +366,10 @@ async fn encrypt_zip(
 
     // Set wrapped key + kid
     manifest.encryption_information.key_access[0].wrapped_key = wrapped_key;
+    if mlkem {
+        manifest.encryption_information.key_access[0].access_type =
+            opentdf_protocol::key_access_type::MLKEM_WRAPPED.to_string();
+    }
     if let Some(kid) = kid {
         manifest.encryption_information.key_access[0].kid = Some(kid);
     }
@@ -877,6 +894,10 @@ fn supports(feature: &str) -> Result<bool, ()> {
         // Writes manifest.json at the zip root and resolves the payload entry
         // from manifest.payload.url (opentdf/spec container rules).
         "spec-container" => Ok(true),
+        // Encrypts to an ML-KEM-1024 KAS key (`mlkem-wrapped`) and decrypts
+        // `mlkem-wrapped` TDFs with an ML-KEM-1024 session key. Attribute-driven
+        // key selection (`autoconfigure`) is still unsupported.
+        "mechanism-mlkem" => Ok(true),
 
         // Official catalog — unsupported until proven
         "assertions"
@@ -896,7 +917,6 @@ fn supports(feature: &str) -> Result<bool, ()> {
         | "mechanism-ec-curves-384-521"
         | "mechanism-xwing"
         | "mechanism-secpmlkem"
-        | "mechanism-mlkem"
         | "ns_grants"
         | "obligations" => Ok(false),
 

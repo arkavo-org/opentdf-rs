@@ -178,6 +178,10 @@ pub mod algorithm {
     pub const EC_P384: &str = "ec:secp384r1";
     /// EC P-521 algorithm for ECIES key wrapping
     pub const EC_P521: &str = "ec:secp521r1";
+    /// ML-KEM-768 (FIPS 203) direct key wrap
+    pub const MLKEM_768: &str = "mlkem:768";
+    /// ML-KEM-1024 (FIPS 203, CNSA 2.0) direct key wrap
+    pub const MLKEM_1024: &str = "mlkem:1024";
 }
 
 impl KeyAccessObject {
@@ -186,6 +190,8 @@ impl KeyAccessObject {
         use crate::manifest::key_access_type;
         if self.key_type == key_access_type::EC_WRAPPED {
             algorithm::EC_P256 // Default to P-256 for EC wrapping
+        } else if self.key_type == key_access_type::MLKEM_WRAPPED {
+            algorithm::MLKEM_1024 // The KAS ML-KEM key; ML-KEM-768 is read-only
         } else {
             algorithm::RSA_2048
         }
@@ -201,6 +207,12 @@ impl KeyAccessObject {
     pub fn is_rsa_wrapped(&self) -> bool {
         use crate::manifest::key_access_type;
         self.key_type == key_access_type::WRAPPED
+    }
+
+    /// Check if this key access uses ML-KEM wrapping
+    pub fn is_mlkem_wrapped(&self) -> bool {
+        use crate::manifest::key_access_type;
+        self.key_type == key_access_type::MLKEM_WRAPPED
     }
 }
 

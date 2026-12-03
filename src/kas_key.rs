@@ -328,6 +328,50 @@ pub async fn fetch_kas_ec_public_key_connect(
     Ok(key_response)
 }
 
+/// Fetch the KAS ML-KEM-1024 public key via ConnectRPC (`algorithm` `mlkem:1024`).
+///
+/// The returned PEM is a `SubjectPublicKeyInfo` with OID `id-alg-ml-kem-1024`;
+/// pass it to [`crate::TdfEncryptBuilder::kas_public_key`] to write an
+/// `mlkem-wrapped` key access object. Anything other than an ML-KEM-1024 key
+/// is refused, so a KAS that falls back to RSA or EC cannot downgrade the
+/// wrap. Pass a no-redirect client (see [`build_kas_key_http_client`]) to
+/// prevent 3xx public-key substitution.
+#[cfg(feature = "kas-client")]
+pub async fn fetch_kas_mlkem_public_key_connect(
+    public_key_url: &str,
+    http_client: &Client,
+) -> Result<KasPublicKeyResponse, KasKeyError> {
+    validate_connect_public_key_url(public_key_url)?;
+
+    let response = http_client
+        .post(public_key_url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .body(r#"{"algorithm":"mlkem:1024"}"#)
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let error_body = response.text().await.unwrap_or_default();
+        return Err(KasKeyError::HttpError(format!(
+            "POST {} -> HTTP {}: {}",
+            public_key_url, status, error_body
+        )));
+    }
+
+    let key_response: KasPublicKeyResponse = response.json().await?;
+    match opentdf_crypto::mlkem_public_key_from_pem(&key_response.public_key) {
+        Ok((opentdf_crypto::MlKemLevel::Kem1024, _)) => Ok(key_response),
+        Ok((level, _)) => Err(KasKeyError::InvalidResponse(format!(
+            "KAS returned a {level:?} key for mlkem:1024"
+        ))),
+        Err(e) => Err(KasKeyError::InvalidResponse(format!(
+            "KAS did not return an ML-KEM-1024 public key: {e}"
+        ))),
+    }
+}
+
 /// Parse and validate a PEM-encoded EC public key (P-256/secp256r1)
 ///
 /// This function validates that the key is in proper PEM format and can be parsed as a P-256 public key.

@@ -95,8 +95,13 @@ use crate::kas_dpop::{CONNECT_REWRAP_PROCEDURE, REWRAP_HTM};
 pub enum KeyType {
     /// Elliptic Curve (P-256) - used for NanoTDF
     EC,
-    /// RSA-2048 - used for Standard TDF (TDF3, ZTDF)
+    /// RSA-2048 - legacy session key for Standard TDF (TDF3, ZTDF)
     RSA,
+    /// ML-KEM-1024 (FIPS 203) - session key for `mlkem-wrapped` Standard TDF.
+    /// The KAS returns the DEK as an `mlkem-wrapped` envelope for this key
+    /// (`entityWrappedKey`, no `sessionPublicKey`), so the DEK never travels
+    /// under a classical key.
+    MlKem1024,
 }
 
 /// Ephemeral key pair for KAS communication
@@ -110,6 +115,13 @@ pub enum EphemeralKeyPair {
     RSA {
         /// aws-lc-rs RSA private key for decryption
         private_key: PrivateDecryptingKey,
+        public_key_pem: String,
+    },
+    #[cfg(feature = "kas-client")]
+    MlKem {
+        /// FIPS 203 expanded ML-KEM-1024 decapsulation key (zeroized on drop)
+        private_key: zeroize::Zeroizing<Vec<u8>>,
+        /// SubjectPublicKeyInfo PEM (`id-alg-ml-kem-1024`), sent as `clientPublicKey`
         public_key_pem: String,
     },
 }
@@ -166,6 +178,21 @@ impl EphemeralKeyPair {
                     public_key_pem,
                 })
             }
+            KeyType::MlKem1024 => {
+                let level = opentdf_crypto::MlKemLevel::Kem1024;
+                let (public_key, private_key) = opentdf_crypto::MlKemWrapper::new(level)
+                    .generate_keypair()
+                    .map_err(|e| KasError::CryptoError {
+                        operation: "ML-KEM_key_generation".to_string(),
+                        reason: e.to_string(),
+                    })?;
+                let public_key_pem = opentdf_crypto::mlkem_public_key_to_pem(level, &public_key)
+                    .map_err(|e| KasError::Pkcs8Error(e.to_string()))?;
+                Ok(EphemeralKeyPair::MlKem {
+                    private_key,
+                    public_key_pem,
+                })
+            }
         }
     }
 
@@ -174,6 +201,7 @@ impl EphemeralKeyPair {
         match self {
             EphemeralKeyPair::EC { public_key_pem, .. } => public_key_pem,
             EphemeralKeyPair::RSA { public_key_pem, .. } => public_key_pem,
+            EphemeralKeyPair::MlKem { public_key_pem, .. } => public_key_pem,
         }
     }
 }
@@ -559,9 +587,22 @@ impl KasClient {
     }
 
     /// Returns the unwrapped payload key ready for TDF decryption
+    ///
+    /// The session key follows the key access objects: an `mlkem-wrapped`
+    /// object gets an ML-KEM-1024 session key, so the KAS returns the DEK
+    /// under ML-KEM too; anything else keeps the RSA-2048 session key.
     pub async fn rewrap_standard_tdf(&self, manifest: &TdfManifest) -> Result<Vec<u8>, KasError> {
-        // Generate RSA ephemeral key pair for Standard TDF
-        let ephemeral_key_pair = EphemeralKeyPair::new(KeyType::RSA)?;
+        let session_key_type = if manifest
+            .encryption_information
+            .key_access
+            .iter()
+            .any(|kao| kao.is_mlkem_wrapped())
+        {
+            KeyType::MlKem1024
+        } else {
+            KeyType::RSA
+        };
+        let ephemeral_key_pair = EphemeralKeyPair::new(session_key_type)?;
 
         // Build the unsigned rewrap request
         let unsigned_request = self.build_rewrap_request(manifest, &ephemeral_key_pair)?;
@@ -983,6 +1024,18 @@ impl KasClient {
                     })?;
 
                 Ok(plaintext_slice.to_vec())
+            }
+            EphemeralKeyPair::MlKem { private_key, .. } => {
+                // ML-KEM session key: the KAS returned the DEK as an
+                // `mlkem-wrapped` envelope to our ML-KEM-1024 key (opentdf/platform
+                // `Provider.tdf3Rewrap` with an ML-KEM `clientPublicKey`).
+                use opentdf_crypto::kem::KeyEncapsulation;
+                opentdf_crypto::MlKemWrapper::new(opentdf_crypto::MlKemLevel::Kem1024)
+                    .unwrap(&wrapped_key.to_vec(), private_key)
+                    .map_err(|e| KasError::UnwrapError {
+                        algorithm: "ML-KEM-1024".to_string(),
+                        reason: e.to_string(),
+                    })
             }
             EphemeralKeyPair::EC { private_key, .. } => {
                 // EC/ECDH unwrap (EC client key) — sessionPublicKey is required.

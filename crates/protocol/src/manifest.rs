@@ -267,6 +267,9 @@ pub mod key_access_type {
     pub const WRAPPED: &str = "wrapped";
     /// EC-wrapped key (ECIES: ECDH + HKDF + AES-GCM)
     pub const EC_WRAPPED: &str = "ec-wrapped";
+    /// ML-KEM wrapped key (FIPS 203 ML-KEM + AES-256-GCM keyed by the shared
+    /// secret; `wrappedKey` is the DER `MLKEMWrappedKey` envelope)
+    pub const MLKEM_WRAPPED: &str = "mlkem-wrapped";
     /// Remote key access (key stored on KAS)
     pub const REMOTE: &str = "remote";
     /// Remote wrapped key access
@@ -337,9 +340,23 @@ impl KeyAccess {
         }
     }
 
+    /// Creates a new KeyAccess object for an ML-KEM wrapped key
+    /// (`mlkem-wrapped`, no ephemeral public key)
+    pub fn new_mlkem_wrapped(url: String) -> Self {
+        KeyAccess {
+            access_type: key_access_type::MLKEM_WRAPPED.to_string(),
+            ..Self::new(url)
+        }
+    }
+
     /// Check if this key access uses EC wrapping
     pub fn is_ec_wrapped(&self) -> bool {
         self.access_type == key_access_type::EC_WRAPPED
+    }
+
+    /// Check if this key access uses ML-KEM wrapping
+    pub fn is_mlkem_wrapped(&self) -> bool {
+        self.access_type == key_access_type::MLKEM_WRAPPED
     }
 
     /// Check if this key access uses RSA wrapping
