@@ -40,8 +40,6 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use rand::RngCore;
-use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
 use super::KemError;
@@ -290,13 +288,15 @@ pub fn seal_dek_with_shared_secret(shared_secret: &[u8], dek: &[u8]) -> Result<V
         return Err(KemError::WrapError("Cannot wrap an empty key".to_string()));
     }
     let cipher = shared_secret_cipher(shared_secret)?;
-    let mut nonce = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+    let nonce = crate::helpers::generate_nonce();
     let sealed = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: dek, aad: &[] })
+        .encrypt(
+            Nonce::from_slice(nonce.as_slice()),
+            Payload { msg: dek, aad: &[] },
+        )
         .map_err(|_| KemError::WrapError("AES-256-GCM key wrapping failed".to_string()))?;
     let mut out = Vec::with_capacity(NONCE_LEN + sealed.len());
-    out.extend_from_slice(&nonce);
+    out.extend_from_slice(nonce.as_slice());
     out.extend_from_slice(&sealed);
     Ok(out)
 }
@@ -519,8 +519,8 @@ mod tests {
 
     #[test]
     fn seal_and_open_with_shared_secret() {
-        let ss = [7u8; 32];
-        let dek = [9u8; 32];
+        let ss = crate::helpers::generate_key_32();
+        let dek = crate::helpers::generate_key_32();
         let sealed = seal_dek_with_shared_secret(&ss, &dek).unwrap();
         assert_eq!(sealed.len(), 12 + 32 + 16);
         assert_eq!(
@@ -533,7 +533,8 @@ mod tests {
         let mut tampered = sealed.clone();
         tampered[20] ^= 1;
         assert!(open_dek_with_shared_secret(&ss, &tampered).is_err());
-        assert!(open_dek_with_shared_secret(&[8u8; 32], &sealed).is_err());
+        let other = crate::helpers::generate_key_32();
+        assert!(open_dek_with_shared_secret(&other, &sealed).is_err());
         assert!(open_dek_with_shared_secret(&ss[..16], &sealed).is_err());
         assert!(seal_dek_with_shared_secret(&ss, &[]).is_err());
     }
