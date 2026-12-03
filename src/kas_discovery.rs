@@ -591,7 +591,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client().unwrap();
         let cfg = fetch_well_known(&server.url(), &http).await.unwrap();
         assert!(cfg.kas.is_some());
         assert_eq!(
@@ -610,7 +610,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client().unwrap();
         let err = fetch_well_known(&server.url(), &http).await.unwrap_err();
         match err {
             opentdf_protocol::KasError::HttpError { status, .. } => assert_eq!(status, 404),
@@ -628,7 +628,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client().unwrap();
         let url_with_slash = format!("{}/", server.url());
         let cfg = fetch_well_known(&url_with_slash, &http).await.unwrap();
         assert!(cfg.kas.is_some());

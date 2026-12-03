@@ -127,7 +127,7 @@ fn validate_connect_public_key_url(public_key_url: &str) -> Result<(), KasKeyErr
 /// from an unvalidated host.
 #[cfg(feature = "kas-client")]
 pub fn build_kas_key_http_client() -> Result<Client, KasKeyError> {
-    Client::builder()
+    crate::tls::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(KasKeyError::ReqwestError)
@@ -485,7 +485,7 @@ PvJX+E+ceUD7JIZc87FvaA5OqwFUFXqJfYNU4ZE7d6ovRja8JwnErHa+7pEk6KkN
             .await;
 
         let url = format!("{}/kas.AccessService/PublicKey", server.url());
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client().unwrap();
         let resp = fetch_kas_public_key_connect(&url, &http).await.unwrap();
         assert!(resp.public_key.starts_with("-----BEGIN PUBLIC KEY-----"));
         assert_eq!(resp.kid, "r1");
@@ -504,7 +504,7 @@ PvJX+E+ceUD7JIZc87FvaA5OqwFUFXqJfYNU4ZE7d6ovRja8JwnErHa+7pEk6KkN
             .await;
 
         let url = format!("{}/kas.AccessService/PublicKey", server.url());
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client().unwrap();
         let resp = fetch_kas_ec_public_key_connect(&url, &http).await.unwrap();
         assert_eq!(resp.kid, "ec:secp256r1");
     }
