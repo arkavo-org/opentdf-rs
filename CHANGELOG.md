@@ -10,7 +10,7 @@
 
 ### Changed
 
-- **Breaking:** the re-exported `opentdf::ed25519_dalek` is now `ed25519-dalek` 3, and `kas::CallerKey::Ed25519` holds its `SigningKey`. A key built with `ed25519-dalek` 2 no longer fits; build it through `opentdf::ed25519_dalek`. `SigningKey::from_bytes` is unchanged. Key generation in `ed25519-dalek` 3 takes a `rand_core` 0.10 generator, re-exported as `ed25519_dalek::rand_core`. DPoP proofs and signed request tokens are byte-for-byte the same.
+- **Breaking:** the re-exported `opentdf::ed25519_dalek` is now `ed25519-dalek` 3, and `kas::CallerKey::Ed25519` holds its `SigningKey`. A key built with `ed25519-dalek` 2 no longer fits; build it through `opentdf::ed25519_dalek`. `SigningKey::from_bytes` is unchanged. `opentdf` does not generate keys and leaves `ed25519-dalek`'s `rand_core` feature off, so `SigningKey::generate` is not reachable through the re-export: build a key from 32 random bytes with `SigningKey::from_bytes`, or depend on `ed25519-dalek = { version = "3", features = ["rand_core"] }` directly. DPoP proofs and signed request tokens are byte-for-byte the same.
 
 ## [0.21.0] — 2026-11-27
 
