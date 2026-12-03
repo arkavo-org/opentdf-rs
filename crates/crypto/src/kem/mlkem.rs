@@ -519,8 +519,8 @@ mod tests {
 
     #[test]
     fn seal_and_open_with_shared_secret() {
-        let ss = crate::helpers::generate_key_32();
-        let dek = crate::helpers::generate_key_32();
+        let ss: [u8; 32] = rand::random();
+        let dek: [u8; 32] = rand::random();
         let sealed = seal_dek_with_shared_secret(&ss, &dek).unwrap();
         assert_eq!(sealed.len(), 12 + 32 + 16);
         assert_eq!(
@@ -533,7 +533,7 @@ mod tests {
         let mut tampered = sealed.clone();
         tampered[20] ^= 1;
         assert!(open_dek_with_shared_secret(&ss, &tampered).is_err());
-        let other = crate::helpers::generate_key_32();
+        let other: [u8; 32] = rand::random();
         assert!(open_dek_with_shared_secret(&other, &sealed).is_err());
         assert!(open_dek_with_shared_secret(&ss[..16], &sealed).is_err());
         assert!(seal_dek_with_shared_secret(&ss, &[]).is_err());
