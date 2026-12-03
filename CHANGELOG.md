@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-12-02
+
+### Security
+
+- **RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 scalar multiplication).** `ed25519-dalek` moves from 2 to 3, which takes `curve25519-dalek` from 4.1.3 to 5. Only 5.1.0 and later carry the fix and there is no patched 4.x, so `opentdf` also requires `curve25519-dalek` 5.1 itself: `ed25519-dalek` 3.0.0 alone would accept the still-affected 5.0.0.
+
+### Changed
+
+- **Breaking:** the re-exported `opentdf::ed25519_dalek` is now `ed25519-dalek` 3, and `kas::CallerKey::Ed25519` holds its `SigningKey`. A key built with `ed25519-dalek` 2 no longer fits; build it through `opentdf::ed25519_dalek`. `SigningKey::from_bytes` is unchanged. Key generation in `ed25519-dalek` 3 takes a `rand_core` 0.10 generator, re-exported as `ed25519_dalek::rand_core`. DPoP proofs and signed request tokens are byte-for-byte the same.
+
 ## [0.21.0] — 2026-11-27
 
 ### Added
