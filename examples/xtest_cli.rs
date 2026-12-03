@@ -162,7 +162,7 @@ async fn fetch_access_token(config: &Config) -> Result<String, Box<dyn std::erro
         .clone()
         .unwrap_or_else(|| format!("{}/token", config.platform_root()));
 
-    let client = reqwest::Client::new();
+    let client = opentdf::tls::http_client().expect("HTTP client");
     let resp = client
         .post(&token_url)
         .form(&[
@@ -315,7 +315,7 @@ async fn encrypt_zip(
     let (public_key_pem, kid): (String, Option<String>) = if let Some(pem) = offline_pem {
         (pem.to_string(), None)
     } else {
-        let http_client = reqwest::Client::new();
+        let http_client = opentdf::tls::http_client().expect("HTTP client");
         let root = config.platform_root();
         let kas_pk_url = format!("{}/kas.AccessService/PublicKey", root);
         println!("Fetching KAS public key from {}", kas_pk_url);

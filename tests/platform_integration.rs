@@ -20,7 +20,7 @@ const CLIENT_SECRET: &str = "secret";
 
 /// Helper to get an access token from Keycloak
 async fn get_access_token() -> Result<String, Box<dyn Error>> {
-    let client = reqwest::Client::new();
+    let client = opentdf::tls::http_client().unwrap();
     let params = [
         ("grant_type", "client_credentials"),
         ("client_id", CLIENT_ID),
@@ -40,7 +40,7 @@ async fn get_access_token() -> Result<String, Box<dyn Error>> {
 
 /// Helper to get KAS public key from platform
 async fn get_kas_public_key() -> Result<String, Box<dyn Error>> {
-    let client = reqwest::Client::new();
+    let client = opentdf::tls::http_client().unwrap();
     let response = client
         .get(format!("{}/kas/v2/kas_public_key", PLATFORM_ENDPOINT))
         .send()
@@ -59,7 +59,7 @@ async fn get_kas_public_key() -> Result<String, Box<dyn Error>> {
 #[tokio::test]
 #[ignore] // Run explicitly with --ignored flag
 async fn test_platform_health() -> Result<(), Box<dyn Error>> {
-    let client = reqwest::Client::new();
+    let client = opentdf::tls::http_client().unwrap();
     let response = client
         .get(format!("{}/healthz", PLATFORM_ENDPOINT))
         .send()
@@ -185,7 +185,7 @@ const ARKAVO_PLATFORM: &str = "https://platform.arkavo.net";
 #[ignore]
 async fn connect_well_known_endpoint_returns_kas_config() -> Result<(), Box<dyn Error>> {
     use opentdf::kas_discovery::fetch_well_known;
-    let http = reqwest::Client::new();
+    let http = opentdf::tls::http_client().unwrap();
     let cfg = fetch_well_known(ARKAVO_PLATFORM, &http).await?;
     let kas = cfg.kas.expect("kas block should be present");
     assert!(
@@ -210,7 +210,7 @@ async fn connect_public_key_returns_pem() -> Result<(), Box<dyn Error>> {
     use opentdf::kas_discovery::{KasEndpoints, fetch_well_known};
     use opentdf::kas_key::fetch_kas_public_key_connect;
 
-    let http = reqwest::Client::new();
+    let http = opentdf::tls::http_client().unwrap();
     let cfg = fetch_well_known(ARKAVO_PLATFORM, &http).await?;
     let endpoints = KasEndpoints::from_config(&cfg)?;
     let resp = fetch_kas_public_key_connect(&endpoints.public_key_url, &http).await?;
@@ -236,7 +236,7 @@ async fn connect_rewrap_fails_with_fake_bearer_returns_401() -> Result<(), Box<d
     use opentdf::kas_discovery::fetch_well_known;
     use opentdf_protocol::KasError;
 
-    let http = reqwest::Client::new();
+    let http = opentdf::tls::http_client().unwrap();
     let cfg = fetch_well_known(ARKAVO_PLATFORM, &http).await?;
     // Pass a syntactically-plausible bearer that the platform will reject.
     let client = KasClient::new(&cfg, "eyJhbGciOiJub25lIn0.e30.")?;

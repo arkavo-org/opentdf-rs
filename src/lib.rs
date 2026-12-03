@@ -54,6 +54,7 @@ mod tdf;
 #[cfg(all(
     feature = "_kas-client-base",
     not(any(
+        feature = "rustls-tls-pq",
         feature = "rustls-tls",
         feature = "rustls-tls-no-provider",
         feature = "rustls-tls-webpki-roots-no-provider",
@@ -62,10 +63,13 @@ mod tdf;
 ))]
 compile_error!(
     "opentdf: `kas-client` / `kas-client-rustcrypto` requires an explicit TLS feature when \
-     `default-features = false` is set. Enable one of: `rustls-tls`, `native-tls`, \
+     `default-features = false` is set. Enable one of: `rustls-tls-pq` (post-quantum), `rustls-tls`, `native-tls`, \
      `rustls-tls-no-provider` (manual roots / `use_preconfigured_tls`), or \
      `rustls-tls-webpki-roots-no-provider` (webpki roots + process-default CryptoProvider)."
 );
+
+#[cfg(feature = "_kas-client-base")]
+pub mod tls;
 
 #[cfg(feature = "kas-client")]
 pub mod kas;

@@ -174,7 +174,6 @@ mod kas_tests {
     #[ignore] // Requires KAS server
     async fn test_fetch_kas_ec_public_key() {
         use opentdf::{fetch_kas_ec_public_key, validate_ec_public_key_pem};
-        use reqwest::Client;
 
         // Use environment variable or default to production server
         let kas_url =
@@ -182,7 +181,7 @@ mod kas_tests {
 
         println!("Fetching EC public key from {}...", kas_url);
 
-        let client = Client::builder()
+        let client = opentdf::tls::http_client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("Failed to build HTTP client");

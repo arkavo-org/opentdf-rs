@@ -230,7 +230,11 @@ impl KasClient {
     /// sets a caller key, that caller key signs the inner (signed request)
     /// token instead of the ephemeral RSA key.
     ///
-    /// With `rustls-tls-webpki-roots-no-provider` (and without `rustls-tls`),
+    /// With `rustls-tls-pq` (the default) the client offers ML-KEM-1024 first; see
+    /// [`crate::tls`].
+    ///
+    /// With `rustls-tls-webpki-roots-no-provider` (and without `rustls-tls` or
+    /// `rustls-tls-pq`),
     /// install a process-default `rustls::crypto::CryptoProvider` before calling
     /// `KasClient::new`. With `rustls-tls-no-provider` (which bundles neither a
     /// `CryptoProvider` nor root certificates), use
@@ -240,14 +244,14 @@ impl KasClient {
     /// # Panics
     ///
     /// When compiled with `rustls-tls-no-provider` or
-    /// `rustls-tls-webpki-roots-no-provider` (and without `rustls-tls` or
-    /// `native-tls`), `reqwest::ClientBuilder::build` panics if no
+    /// `rustls-tls-webpki-roots-no-provider` (and without `rustls-tls-pq`,
+    /// `rustls-tls` or `native-tls`), `reqwest::ClientBuilder::build` panics if no
     /// process-default `rustls::crypto::CryptoProvider` has been installed.
     pub fn new(
         config: &crate::kas_discovery::OpentdfConfiguration,
         oauth_token: impl Into<String>,
     ) -> Result<Self, KasError> {
-        let builder = Client::builder().timeout(std::time::Duration::from_secs(30));
+        let builder = crate::tls::http_client_builder().timeout(std::time::Duration::from_secs(30));
         Self::with_http_client_builder(config, oauth_token, builder)
     }
 
@@ -1168,7 +1172,7 @@ mod tests {
 
         #[test]
         fn test_with_http_client_validates_urls() {
-            let http = Client::builder()
+            let http = crate::tls::http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap();
@@ -1203,7 +1207,7 @@ mod tests {
                 "x-custom-transport",
                 reqwest::header::HeaderValue::from_static("profile-client"),
             );
-            let http = Client::builder()
+            let http = crate::tls::http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .default_headers(headers)
                 .build()
@@ -1242,7 +1246,8 @@ mod tests {
 
             // Even if the caller's builder enables redirects, `with_http_client_builder`
             // overrides it with `Policy::none()`.
-            let builder = Client::builder().redirect(reqwest::redirect::Policy::limited(5));
+            let builder =
+                crate::tls::http_client_builder().redirect(reqwest::redirect::Policy::limited(5));
             let cfg = OpentdfConfiguration::for_kas_connect(server.url());
             let client = KasClient::with_http_client_builder(&cfg, "token", builder).unwrap();
             let err = client
@@ -1279,7 +1284,7 @@ mod tests {
 
             // Pre-built client that mistakenly allows redirects: `KasClient` must still
             // refuse the response whose final URL differs from the validated endpoint.
-            let http = Client::builder()
+            let http = crate::tls::http_client_builder()
                 .redirect(reqwest::redirect::Policy::limited(5))
                 .build()
                 .unwrap();
