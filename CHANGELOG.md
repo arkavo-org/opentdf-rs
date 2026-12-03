@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-12-03
+
 ### Changed
 
 - **Post-quantum TLS by default.** New `rustls-tls-pq` feature, now in `default = ["kas-client", "rustls-tls-pq"]` and in the deprecated `kas` alias: KAS, key and discovery clients use rustls on aws-lc-rs and offer ML-KEM-1024 first, then X25519MLKEM768, then classical groups (`opentdf::tls::KX_GROUPS`). Before this, the default `rustls-tls` used reqwest's ring provider, which offers no post-quantum key exchange. `rustls-tls` is unchanged for callers who select it (for example with `kas-client-rustcrypto`, where aws-lc-rs can't be built).
