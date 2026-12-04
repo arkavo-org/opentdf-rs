@@ -5,8 +5,8 @@
 
 use crate::policy::{Policy, PolicyError};
 use opentdf_crypto::{
-    HmacError, PayloadKey, calculate_policy_binding, calculate_root_signature,
-    verify_root_signature, verify_segment_hash,
+    EncryptedPayload, EncryptionError, HmacError, PayloadKey, calculate_policy_binding,
+    calculate_root_signature, verify_root_signature, verify_segment_hash,
 };
 
 // Re-export protocol types for backward compatibility
@@ -51,6 +51,26 @@ pub enum IntegrityError {
 
 /// Length in bytes of a GMAC segment tag, the AES-GCM authentication tag.
 const GMAC_TAG_LENGTH: usize = 16;
+
+/// Length in bytes of the AES-256-GCM payload IV.
+const PAYLOAD_IV_LENGTH: usize = 12;
+
+/// The `method.iv` value for an inline (TDF-JSON or TDF-CBOR) container: the
+/// 12-byte payload IV, base64.
+///
+/// `TdfEncryption::encrypt` returns `payload_iv || key_iv`. The `key_iv` is the
+/// nonce of its `encrypted_key`, which nothing in these containers can open (the
+/// policy key never leaves the encrypt call), and the drafts call for a 12-byte
+/// IV.
+pub(crate) fn inline_method_iv(encrypted: &EncryptedPayload) -> Result<String, EncryptionError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+    let iv = BASE64.decode(&encrypted.iv)?;
+    match iv.get(..PAYLOAD_IV_LENGTH) {
+        Some(payload_iv) => Ok(BASE64.encode(payload_iv)),
+        None => Err(EncryptionError::InvalidIvLength(iv.len())),
+    }
+}
 
 /// Extension trait for IntegrityInformation that requires crypto operations
 pub trait IntegrityInformationExt {

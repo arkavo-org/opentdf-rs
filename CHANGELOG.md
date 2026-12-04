@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- TDF-JSON and TDF-CBOR (`TdfJson::encrypt`, `TdfJsonRpc::encrypt`, `TdfCbor::encrypt`) write the 12-byte payload IV to `encryptionInformation.method.iv`, as TDF-JSON §3.1 and the TDF-CBOR schema (`bstr .size 12`) require. They wrote 24 bytes. Readers refuse any other length, so TDF-JSON and TDF-CBOR files from 0.24.0 and earlier no longer open. Archive TDFs and `EncryptedPayload.iv` are unchanged.
+
 ## [0.24.0] — 2026-12-03
 
 ML-KEM-1024 content keys (CNSA 2.0), in the OpenTDF platform's `mlkem-wrapped` format.

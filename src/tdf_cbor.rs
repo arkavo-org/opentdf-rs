@@ -44,6 +44,8 @@
 //! # fn main() {}
 //! ```
 
+#[cfg(feature = "kas-client")]
+use crate::manifest::inline_method_iv;
 use crate::manifest::{
     Assertion, EncryptionInformation, EncryptionMethod, IntegrityInformation,
     IntegrityInformationExt, KeyAccess, RootSignature, Segment,
@@ -1473,19 +1475,17 @@ impl TdfCbor {
         // Extract IV from encryption method
         let iv_bytes = BASE64.decode(&self.manifest.encryption_information.method.iv)?;
 
-        // `method.iv` defaults to empty on read (Java omits it), so a short IV
-        // must be rejected here: `Nonce::from_slice` asserts the length and
-        // would abort the process.
-        if iv_bytes.len() < GCM_NONCE_LENGTH {
+        // `method.iv` defaults to empty on read (Java omits it), and
+        // `Nonce::from_slice` aborts the process on a wrong length.
+        if iv_bytes.len() != GCM_NONCE_LENGTH {
             return Err(EncryptionError::InvalidIvLength(iv_bytes.len()));
         }
-        let payload_iv = &iv_bytes[0..GCM_NONCE_LENGTH];
 
         let cipher = Aes256Gcm::new_from_slice(payload_key)
             .map_err(|_| EncryptionError::InvalidKeyLength)?;
 
         #[allow(deprecated)]
-        let nonce = Nonce::from_slice(payload_iv);
+        let nonce = Nonce::from_slice(&iv_bytes);
 
         let plaintext = cipher
             .decrypt(nonce, ciphertext.as_ref())
@@ -1673,7 +1673,7 @@ impl TdfCborBuilder {
             method: EncryptionMethod {
                 algorithm: "AES-256-GCM".to_string(),
                 is_streamable: true,
-                iv: encrypted_payload.iv.clone(),
+                iv: inline_method_iv(&encrypted_payload)?,
             },
             integrity_information: integrity_info,
             policy: policy_b64,
@@ -1986,5 +1986,49 @@ mod tests {
             matches!(result, Err(EncryptionError::InvalidIvLength(0))),
             "expected InvalidIvLength(0), got {result:?}"
         );
+    }
+
+    /// `method.iv` is the 12-byte payload IV (TDF-CBOR schema `bstr .size 12`),
+    /// and the container still opens after a write and a read.
+    #[cfg(feature = "kas-client")]
+    #[test]
+    fn tdf_cbor_writes_12_byte_method_iv_and_decrypts() {
+        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
+        let (private_pem, public_pem) = generate_test_ec_key_pair();
+
+        let container = TdfCbor::encrypt(b"twelve byte iv")
+            .kas_url(&test_kas_url())
+            .kas_public_key(&public_pem)
+            .policy(policy)
+            .build()
+            .unwrap();
+        let iv_len = |c: &TdfCbor| {
+            BASE64
+                .decode(&c.manifest.encryption_information.method.iv)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(iv_len(&container), 12);
+
+        let kao = &container.manifest.encryption_information.key_access[0];
+        let dek = opentdf_crypto::unwrap_key_with_ec(
+            &private_pem,
+            &kao.wrapped_key,
+            kao.ephemeral_public_key.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(container.decrypt_with_key(&dek).unwrap(), b"twelve byte iv");
+
+        let reread = TdfCbor::from_bytes(&container.to_bytes().unwrap()).unwrap();
+        assert_eq!(iv_len(&reread), 12);
+        assert_eq!(reread.decrypt_with_key(&dek).unwrap(), b"twelve byte iv");
+
+        // Any other length is refused.
+        let mut long = reread;
+        long.manifest.encryption_information.method.iv = BASE64.encode([0u8; 24]);
+        assert!(matches!(
+            long.decrypt_with_key(&dek),
+            Err(EncryptionError::InvalidIvLength(24))
+        ));
     }
 }
