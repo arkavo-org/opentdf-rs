@@ -19,7 +19,11 @@ ML-KEM-1024 content keys (CNSA 2.0), in the OpenTDF platform's `mlkem-wrapped` f
 - `opentdf_protocol::key_access_type::MLKEM_WRAPPED`, `KeyAccess::new_mlkem_wrapped` / `is_mlkem_wrapped`, and `kas::algorithm::{MLKEM_768, MLKEM_1024}`. `KeyAccessObject::detect_algorithm` reads ML-KEM-768 or ML-KEM-1024 from the envelope's ciphertext length.
 - TDF-CBOR key access type enum value `2` = `mlkem-wrapped`.
 - Interop vectors with `github.com/opentdf/platform/lib/ocrypto` v0.14.0, unwrapped in both directions (`tests/mlkem_interop.rs`, `tests/interop/opentdf_platform_mlkem_vectors_test.go`), and an encrypt, KAS rewrap, decrypt test (`tests/mlkem_kas_roundtrip.rs`).
-- `xtest_cli` reports `mechanism-mlkem`, wraps to an ML-KEM KAS key given as `TDF_KAS_PUBLIC_KEY_PATH`, and fetches the KAS `mlkem:1024` key with `XT_WITH_MLKEM=true`. `autoconfigure` and `key_management` stay unsupported.
+- `xtest_cli` reports `mechanism-mlkem`, wraps to an ML-KEM KAS key given as `TDF_KAS_PUBLIC_KEY_PATH`, and fetches the KAS `mlkem:1024` key with `XT_WITH_MLKEM=true`.
+- `autoconfigure` (`kas-client`): looks up the KAS keys that attribute values map to and plans how the payload key is split across them, following the Go SDK's rules. It sends the access token only over HTTPS, or HTTP to a loopback host.
+- `key_split`: splits a payload key into XOR shares and recovers it from a manifest's key access objects, trying each alternative in a split.
+- `KasClient::rewrap_key_access_object` rewraps one key access object, and `KasClient::rewrap_standard_tdf_with_session_key` takes the session key type from the caller.
+- `xtest_cli` supports `autoconfigure`, `key_management` and `session-key-mlkem`: it encrypts to the keys its attributes map to, and sends each key access object to the KAS it names.
 
 ### Changed
 
@@ -32,6 +36,7 @@ ML-KEM-1024 content keys (CNSA 2.0), in the OpenTDF platform's `mlkem-wrapped` f
 
 ### Known gaps
 
+- `TdfArchive::open_and_decrypt` and `decrypt_with_kas` can't open a TDF whose payload key is split. Use `key_split::unwrap_split_payload_key` with `KasClient::rewrap_key_access_object`.
 - Private keys are the FIPS 203 expanded form (3,168 bytes for ML-KEM-1024). The platform's PKCS#8 seed form (64 bytes) cannot be imported until aws-lc-rs exposes seed import.
 
 ## [0.23.0] — 2026-12-03

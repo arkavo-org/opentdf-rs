@@ -195,6 +195,8 @@ pub enum AutoconfigureError {
     InvalidResponse(String),
     #[error("attribute value {0} is not known to the policy service")]
     UnknownValue(String),
+    #[error("invalid platform URL {url}: {reason}")]
+    InvalidPlatformUrl { url: String, reason: String },
     #[error("invalid KAS URI {uri} for {fqn}: {reason}")]
     InvalidKasUri {
         uri: String,
@@ -207,6 +209,19 @@ pub enum AutoconfigureError {
 pub const GET_ATTRIBUTE_VALUES_BY_FQNS: &str =
     "/policy.attributes.AttributesService/GetAttributeValuesByFqns";
 
+/// The URL of a Connect procedure at `platform_url`.
+///
+/// Requests to it carry the caller's access token, so the URL must pass the
+/// same check as a KAS URL: HTTPS, or HTTP to a loopback host.
+fn platform_endpoint(platform_url: &str, procedure: &str) -> Result<String, AutoconfigureError> {
+    let url = format!("{}{}", platform_url.trim_end_matches('/'), procedure);
+    validate_kas_url(&url).map_err(|e| AutoconfigureError::InvalidPlatformUrl {
+        url: platform_url.to_string(),
+        reason: e.to_string(),
+    })?;
+    Ok(url)
+}
+
 /// Ask the policy service at `platform_url` for the attribute values `fqns`.
 ///
 /// Returns the raw Connect JSON response; pass it to
@@ -217,11 +232,7 @@ pub async fn fetch_attribute_values(
     access_token: &str,
     fqns: &[String],
 ) -> Result<Value, AutoconfigureError> {
-    let url = format!(
-        "{}{}",
-        platform_url.trim_end_matches('/'),
-        GET_ATTRIBUTE_VALUES_BY_FQNS
-    );
+    let url = platform_endpoint(platform_url, GET_ATTRIBUTE_VALUES_BY_FQNS)?;
     let response = http_client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -262,11 +273,7 @@ pub async fn fetch_registered_kas_uris(
     platform_url: &str,
     access_token: &str,
 ) -> Result<Vec<String>, AutoconfigureError> {
-    let url = format!(
-        "{}{}",
-        platform_url.trim_end_matches('/'),
-        LIST_KEY_ACCESS_SERVERS
-    );
+    let url = platform_endpoint(platform_url, LIST_KEY_ACCESS_SERVERS)?;
     let mut uris = Vec::new();
     let mut offset: u64 = 0;
     // Bounded: a registry larger than this is not a test platform.
@@ -567,6 +574,51 @@ mod tests {
 
     fn fqn(attr: &str, value: &str) -> String {
         format!("https://example.com/attr/{attr}/value/{value}")
+    }
+
+    // `.invalid` never resolves, so no token leaves the machine if the check is missing.
+    const REMOTE_HTTP: &str = "http://platform.invalid";
+
+    fn http_client() -> reqwest::Client {
+        crate::kas_key::build_kas_key_http_client().unwrap()
+    }
+
+    #[tokio::test]
+    async fn attribute_lookup_refuses_remote_plain_http() {
+        let err = fetch_attribute_values(&http_client(), REMOTE_HTTP, "token", &[fqn("a", "v")])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AutoconfigureError::InvalidPlatformUrl { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kas_registry_lookup_refuses_remote_plain_http() {
+        let err = fetch_registered_kas_uris(&http_client(), REMOTE_HTTP, "token")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AutoconfigureError::InvalidPlatformUrl { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kas_registry_lookup_allows_loopback_http() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", LIST_KEY_ACCESS_SERVERS)
+            .match_header("authorization", "Bearer token")
+            .with_body(json!({"keyAccessServers": [{"uri": KM1}]}).to_string())
+            .create_async()
+            .await;
+        let uris = fetch_registered_kas_uris(&http_client(), &server.url(), "token")
+            .await
+            .unwrap();
+        assert_eq!(uris, [KM1]);
+        mock.assert_async().await;
     }
 
     #[test]
