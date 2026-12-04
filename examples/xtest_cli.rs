@@ -965,10 +965,10 @@ async fn decrypt_zip(
         println!("Decrypting via KAS rewrap (client_credentials)…");
         let token = fetch_access_token(config).await?;
         let manifest = &entry.manifest;
-        let session_key_type = match session_key_type_from_env()? {
-            Some(t) => t,
-            None => KasClient::session_key_type_for(manifest),
-        };
+        // XT_WITH_SESSION_KEY_ALGORITHM wins; otherwise each key access
+        // object, rewrapped on its own below, gets a session key of its own
+        // kind (ML-KEM-1024 for `mlkem-wrapped`, else RSA-2048).
+        let session_key_override = session_key_type_from_env()?;
 
         // Each key access object goes to the KAS its `url` names, and only if
         // that KAS is allowed: the access token must not go to a KAS a TDF
@@ -995,6 +995,12 @@ async fn decrypt_zip(
         let key = opentdf::key_split::unwrap_split_payload_key(manifest, |index| {
             let root = kas_connect_root(&manifest.encryption_information.key_access[index].url);
             let client = &clients[&root];
+            let kao = &manifest.encryption_information.key_access[index];
+            let session_key_type = session_key_override.unwrap_or(if kao.is_mlkem_wrapped() {
+                opentdf::KeyType::MlKem1024
+            } else {
+                opentdf::KeyType::RSA
+            });
             client.rewrap_key_access_object(manifest, index, session_key_type)
         })
         .await?;

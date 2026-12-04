@@ -99,11 +99,11 @@ impl MlKemLevel {
 
 /// ML-KEM (Module Lattice-based KEM, FIPS 203) wrapper.
 ///
-/// When the `aws-lc-provider` feature is enabled, this uses AWS-LC's FIPS 203
-/// ML-KEM implementation and the OpenTDF platform's `mlkem-wrapped` direct
-/// key wrap: the wrapped key is the DER [`super::mlkem::MlKemEnvelope`].
-/// Without `aws-lc-provider` (e.g., WASM builds), `wrap` and `unwrap` return
-/// `KemError::UnsupportedAlgorithm`.
+/// When the `mlkem` feature is enabled (`aws-lc-provider` turns it on), this
+/// uses AWS-LC's FIPS 203 ML-KEM implementation and the OpenTDF platform's
+/// `mlkem-wrapped` direct key wrap: the wrapped key is the DER
+/// [`super::mlkem::MlKemEnvelope`]. Without it (e.g., WASM builds), `wrap`
+/// and `unwrap` return `KemError::UnsupportedAlgorithm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MlKemWrapper {
     /// Security level (determines parameter set)
@@ -126,7 +126,7 @@ impl Default for MlKemWrapper {
     }
 }
 
-#[cfg(feature = "aws-lc-provider")]
+#[cfg(feature = "mlkem")]
 mod aws_lc_ml_kem {
     use super::*;
     use crate::kem::mlkem::{
@@ -318,10 +318,10 @@ mod aws_lc_ml_kem {
     }
 }
 
-#[cfg(feature = "aws-lc-provider")]
+#[cfg(feature = "mlkem")]
 pub use aws_lc_ml_kem::{unwrap_key_with_mlkem, wrap_key_with_mlkem};
 
-#[cfg(not(feature = "aws-lc-provider"))]
+#[cfg(not(feature = "mlkem"))]
 impl KeyEncapsulation for MlKemWrapper {
     type PublicKey = Vec<u8>;
     type PrivateKey = Vec<u8>;
@@ -329,7 +329,7 @@ impl KeyEncapsulation for MlKemWrapper {
 
     fn wrap(&self, _key: &[u8], _public_key: &Self::PublicKey) -> Result<Vec<u8>, KemError> {
         Err(KemError::UnsupportedAlgorithm(
-            "ML-KEM requires the `aws-lc-provider` feature".to_string(),
+            "ML-KEM requires the `mlkem` (or `aws-lc-provider`) feature".to_string(),
         ))
     }
 
@@ -339,7 +339,7 @@ impl KeyEncapsulation for MlKemWrapper {
         _private_key: &Self::PrivateKey,
     ) -> Result<Vec<u8>, KemError> {
         Err(KemError::UnsupportedAlgorithm(
-            "ML-KEM requires the `aws-lc-provider` feature".to_string(),
+            "ML-KEM requires the `mlkem` (or `aws-lc-provider`) feature".to_string(),
         ))
     }
 }
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(kem.security_level, MlKemLevel::Kem1024);
     }
 
-    #[cfg(not(feature = "aws-lc-provider"))]
+    #[cfg(not(feature = "mlkem"))]
     #[test]
     fn test_ml_kem_requires_aws_lc_provider() {
         let kem = MlKemWrapper::default();
@@ -594,7 +594,7 @@ mod tests {
         assert!(matches!(result, Err(KemError::UnsupportedAlgorithm(_))));
     }
 
-    #[cfg(feature = "aws-lc-provider")]
+    #[cfg(feature = "mlkem")]
     mod aws_lc_tests {
         use super::*;
 
@@ -684,7 +684,7 @@ mod tests {
             ));
         }
 
-        #[cfg(feature = "kem-rsa")]
+        #[cfg(all(feature = "kem-rsa", feature = "aws-lc-provider"))]
         #[test]
         fn test_hybrid_rsa_ml_kem_round_trip_and_isolation() {
             use crate::kem::rsa::OaepHash;

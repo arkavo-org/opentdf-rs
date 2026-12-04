@@ -33,7 +33,7 @@
 //! [`MlKemEnvelope::from_der_for_level`] and
 //! [`open_dek_with_shared_secret`] around its own decapsulate call. The
 //! encapsulation and decapsulation helpers that need ML-KEM itself are on
-//! [`super::pqc::MlKemWrapper`] (feature `aws-lc-provider`).
+//! [`super::pqc::MlKemWrapper`] (feature `mlkem`, which `aws-lc-provider` turns on).
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -422,6 +422,34 @@ pub fn mlkem_public_key_to_pem(level: MlKemLevel, raw: &[u8]) -> Result<String, 
 
 /// Parse a `PUBLIC KEY` PEM holding an ML-KEM-768 or ML-KEM-1024 key.
 pub fn mlkem_public_key_from_pem(pem: &str) -> Result<(MlKemLevel, Vec<u8>), KemError> {
+    mlkem_public_key_from_spki_der(&public_key_pem_to_der(pem)?)
+}
+
+/// Whether `pem` is a `PUBLIC KEY` PEM whose AlgorithmIdentifier names
+/// ML-KEM-768 or ML-KEM-1024, whether or not the key itself is well formed.
+///
+/// Encrypt builders use this to pick the ML-KEM wrap, so a malformed ML-KEM
+/// key fails with an ML-KEM error instead of falling through to RSA or EC.
+/// [`is_mlkem_public_key_pem`] also checks the key.
+pub fn names_mlkem_algorithm_pem(pem: &str) -> bool {
+    let Ok(der) = public_key_pem_to_der(pem) else {
+        return false;
+    };
+    let alg_oid = || -> Result<Option<MlKemLevel>, KemError> {
+        let spki = read_only_tlv(&der, TAG_SEQUENCE, "SubjectPublicKeyInfo")?;
+        let (alg_tag, alg_id, _) = read_tlv(spki)?;
+        if alg_tag != TAG_SEQUENCE {
+            return Ok(None);
+        }
+        let (oid_tag, oid, _) = read_tlv(alg_id)?;
+        Ok((oid_tag == TAG_OID)
+            .then(|| MlKemLevel::from_oid(oid))
+            .flatten())
+    };
+    matches!(alg_oid(), Ok(Some(_)))
+}
+
+fn public_key_pem_to_der(pem: &str) -> Result<Vec<u8>, KemError> {
     let pem = pem.trim();
     let body = pem
         .strip_prefix(PEM_PUBLIC_KEY_BEGIN)
@@ -435,10 +463,9 @@ pub fn mlkem_public_key_from_pem(pem: &str) -> Result<(MlKemLevel, Vec<u8>), Kem
         ));
     }
     let b64: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let der = BASE64
+    BASE64
         .decode(b64)
-        .map_err(|e| KemError::EncodingError(format!("PEM body is not base64: {e}")))?;
-    mlkem_public_key_from_spki_der(&der)
+        .map_err(|e| KemError::EncodingError(format!("PEM body is not base64: {e}")))
 }
 
 /// Whether `pem` is a `PUBLIC KEY` PEM holding an ML-KEM-768 or ML-KEM-1024 key.
@@ -614,6 +641,20 @@ mod tests {
             .concat(),
         );
         assert!(mlkem_public_key_from_spki_der(&short).is_err());
+
+        // Both name ML-KEM, so the encrypt builders take the ML-KEM path and
+        // report the ML-KEM error; the RSA key does not.
+        let pem = |der: &[u8]| {
+            format!(
+                "{PEM_PUBLIC_KEY_BEGIN}\n{}\n{PEM_PUBLIC_KEY_END}\n",
+                BASE64.encode(der)
+            )
+        };
+        assert!(names_mlkem_algorithm_pem(&pem(&short)));
+        assert!(!is_mlkem_public_key_pem(&pem(&short)));
+        assert!(names_mlkem_algorithm_pem(&pem(&with_params)));
+        assert!(!names_mlkem_algorithm_pem(&pem(&rsa)));
+        assert!(!names_mlkem_algorithm_pem("not a key"));
 
         // ML-KEM-512 has no OID
         assert!(mlkem_public_key_to_spki_der(MlKemLevel::Kem512, &[0u8; 800]).is_err());

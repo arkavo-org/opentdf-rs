@@ -18,6 +18,9 @@ pub use ec_unwrap::{
 #[cfg(feature = "rsa")]
 pub use rsa_unwrap::{rsa_unwrap, rsa_unwrap_with_policy_binding};
 
+// Lives in `policy_binding` now; re-exported so the `unwrap` path still resolves.
+pub use crate::policy_binding::verify_standard_policy_binding;
+
 #[cfg(feature = "mlkem")]
 pub use mlkem_unwrap::{
     KasMlKemKeypair, client_public_key_level, is_mlkem_public_key_pem, mlkem_rewrap_for_client,

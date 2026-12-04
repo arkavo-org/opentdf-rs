@@ -169,7 +169,10 @@ pub fn mlkem_rewrap_for_client(
     dek: &[u8],
     client_public_key_pem: &str,
 ) -> Result<Vec<u8>, KasServerError> {
-    let (level, raw) = mlkem_public_key_from_pem(client_public_key_pem).map_err(kem_err)?;
+    // Every way the client's key can fail to parse is a bad public key; `kem_err`
+    // would report a wrong-length key as `InvalidPrivateKey`.
+    let (level, raw) = mlkem_public_key_from_pem(client_public_key_pem)
+        .map_err(|e| KasServerError::InvalidPublicKey(e.to_string()))?;
     MlKemWrapper::new(level)
         .wrap(dek, &raw)
         .map_err(|e| KasServerError::AesGcmError(e.to_string()))
@@ -307,5 +310,34 @@ mod tests {
         let ec = crate::KasEcKeypair::generate().unwrap();
         assert_eq!(client_public_key_level(ec.public_key_pem()), None);
         assert!(mlkem_rewrap_for_client(DEK, ec.public_key_pem()).is_err());
+
+        // An ML-KEM-1024 client key of the wrong length is a bad public key.
+        let short = opentdf_crypto::mlkem_public_key_to_pem(
+            MlKemLevel::Kem768,
+            &vec![0u8; MlKemLevel::Kem768.public_key_size()],
+        )
+        .unwrap();
+        // Relabel the ML-KEM-768 key as ML-KEM-1024, so its length is wrong.
+        let der = {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let body: String = short.lines().filter(|l| !l.starts_with("-----")).collect();
+            let mut der = STANDARD.decode(body).unwrap();
+            // The OID's last byte names the parameter set: 0x02 is 768, 0x03 is 1024.
+            let oid_end = 4 + 2 + 2 + 9 - 1;
+            assert_eq!(der[oid_end], 0x02);
+            der[oid_end] = 0x03;
+            der
+        };
+        let pem = {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            format!(
+                "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+                STANDARD.encode(der)
+            )
+        };
+        assert!(matches!(
+            mlkem_rewrap_for_client(DEK, &pem),
+            Err(KasServerError::InvalidPublicKey(_))
+        ));
     }
 }
