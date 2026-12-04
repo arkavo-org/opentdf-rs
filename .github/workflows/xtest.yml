@@ -1,7 +1,8 @@
 # Community cross-test: opentdf-rs (this repo) ↔ go peer via opentdf-tests.
 #
 # Pulls arkavo-org/opentdf-tests (default: main tip). Runs platform containers
-# and pytest for rust × go Base TDF Stage-1 only.
+# and pytest for rust × go: Base TDF Stage-1, then the PQ/T KEM cases in
+# test_pqc.py against two key-management KAS instances (km1, km2).
 #
 # Cross-repo: opentdf-tests community-xtest.yml exercises opentdf-rs the other
 # direction (floating release pin). This workflow wires the PR/commit under test.
@@ -31,16 +32,16 @@ on:
       platform-ref:
         required: false
         type: string
-        # TODO: back to `latest` once a service/* release includes
-        # opentdf/platform#4081 (KAS accepts spec Base64(HMAC) policy bindings).
-        default: ca178b05ee15c0ba5b075f0a2b05d1da6dd585bc
+        # service/v0.30.0+ carries opentdf/platform#4223 (KAS accepts spec
+        # Base64(HMAC) policy bindings), which this crate writes.
+        default: latest
         description: "opentdf/platform ref: 'latest'/'lts', branch, tag, or SHA"
       otdfctl-ref:
         required: false
         type: string
-        # TODO: back to `latest` once an otdfctl/* release includes
-        # opentdf/platform#4063 (Go reads the spec manifest.json entry).
-        default: 29498d207c8b7b80ab820ba50b0f674026ab277f
+        # otdfctl/v0.39.0+ carries opentdf/platform#4063 (Go reads the spec
+        # manifest.json entry) and can create ML-KEM KAS keys.
+        default: latest
         description: "go/otdfctl peer ref: 'latest'/'lts', branch, tag, or SHA"
 
 concurrency:
@@ -65,17 +66,12 @@ jobs:
       go-channel: ${{ steps.resolve.outputs.go-channel }}
     env:
       TESTS_REF_IN: ${{ inputs.tests-ref || 'latest' }}
-      # Pinned until a service/* release includes opentdf/platform#4081:
-      # this crate writes spec-form policy bindings, which released KAS
-      # versions reject.
-      PLATFORM_REF_IN: ${{ inputs.platform-ref || 'ca178b05ee15c0ba5b075f0a2b05d1da6dd585bc' }}
-      # Pinned until an otdfctl/* release includes opentdf/platform#4063:
-      # released go reads only 0.manifest.json; this crate writes the spec
-      # name manifest.json.
-      OTDFCTL_REF_IN: ${{ inputs.otdfctl-ref || '29498d207c8b7b80ab820ba50b0f674026ab277f' }}
+      PLATFORM_REF_IN: ${{ inputs.platform-ref || 'latest' }}
+      OTDFCTL_REF_IN: ${{ inputs.otdfctl-ref || 'latest' }}
       GH_TOKEN: ${{ github.token }}
-      # Live main while community suite tracks Stage-1 rust ↔ go there.
-      TESTS_FALLBACK_REF: main
+      # TODO: back to main once arkavo-org/opentdf-tests#16 merges (installed
+      # otdfctl for ML-KEM keys, km2, mlkem-768-encrypt gate).
+      TESTS_FALLBACK_REF: feat/pqc-xtest-green
     steps:
       - name: Resolve pins
         id: resolve
@@ -128,11 +124,8 @@ jobs:
             GO_REF="$OTDFCTL_REF_IN"
             GO_CHANNEL="$OTDFCTL_REF_IN"
             # otdf-sdk-mgr builds PR heads from source under the tag pull-<n>
-            # (sdk/go/dist/pull-<n>). The default pin is PR #4063's head commit,
-            # which it resolves through refs/pull/4063/head.
-            if [[ "$OTDFCTL_REF_IN" == "29498d207c8b7b80ab820ba50b0f674026ab277f" ]]; then
-              GO_CHANNEL="pull-4063"
-            elif [[ "$OTDFCTL_REF_IN" =~ ^refs/pull/([0-9]+)/ ]]; then
+            # (sdk/go/dist/pull-<n>).
+            if [[ "$OTDFCTL_REF_IN" =~ ^refs/pull/([0-9]+)/ ]]; then
               GO_CHANNEL="pull-${BASH_REMATCH[1]}"
             fi
           fi
@@ -293,6 +286,83 @@ jobs:
             echo "PLATFORM_VERSION=${PLATFORM_TAG}" >> "$GITHUB_ENV"
           fi
 
+      # km1 and km2 (key-management KAS) host the PQ/T and EC managed keys
+      # used by test_pqc.py.
+      - name: Detect key-management support + root key
+        id: km-check
+        working-directory: ${{ steps.run-platform.outputs.platform-working-dir }}
+        run: |-
+          OT_CONFIG_FILE="$(pwd)/opentdf.yaml"
+          # Field declared at all (true or false) means this platform build
+          # understands the key_management flag. Check the stable path
+          # (opentdf/platform#3896) and the older preview path.
+          key_management=$(yq e '.services.kas.key_management' "$OT_CONFIG_FILE" 2>/dev/null || echo "null")
+          preview_key_management=$(yq e '.services.kas.preview.key_management' "$OT_CONFIG_FILE" 2>/dev/null || echo "null")
+          case "$key_management:$preview_key_management" in
+            true:*|false:*|*:true|*:false) echo "supported=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "supported=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+          existing_root_key=$(yq e '.services.kas.root_key' "$OT_CONFIG_FILE" 2>/dev/null || echo "")
+          if [ -n "$existing_root_key" ] && [ "$existing_root_key" != "null" ]; then
+            echo "root_key=$existing_root_key" >> "$GITHUB_OUTPUT"
+          else
+            echo "root_key=$(openssl rand -hex 32)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Start key-management KAS (km1)
+        id: kas-km1
+        uses: opentdf/platform/test/start-additional-kas@6dd5f649347fb2314c6090ea6d090a5c673d58a6 # ci-startup-yaml-fix (opentdf/platform#3750)
+        with:
+          ec-tdf-enabled: true
+          key-management: ${{ steps.km-check.outputs.supported }}
+          kas-name: km1
+          kas-port: 8585
+          log-type: json
+          pqc-enabled: true
+          root-key: ${{ steps.km-check.outputs.root_key }}
+
+      - name: Start key-management KAS (km2)
+        id: kas-km2
+        uses: opentdf/platform/test/start-additional-kas@6dd5f649347fb2314c6090ea6d090a5c673d58a6 # ci-startup-yaml-fix (opentdf/platform#3750)
+        with:
+          ec-tdf-enabled: true
+          key-management: ${{ steps.km-check.outputs.supported }}
+          kas-name: km2
+          kas-port: 8686
+          log-type: json
+          pqc-enabled: true
+          root-key: ${{ steps.km-check.outputs.root_key }}
+
+      - name: Select go channel
+        working-directory: otdftests/xtest
+        run: |-
+          set -euo pipefail
+          GO_CH="${GO_CHANNEL}"
+          # go dist may be under tag (release install) or main (head). Prefer
+          # the channel from resolve-refs; fall back to whatever exists.
+          if [[ ! -x "sdk/go/dist/${GO_CH}/cli.sh" ]]; then
+            if [[ -x sdk/go/dist/main/cli.sh ]]; then
+              GO_CH=main
+            elif [[ -d sdk/go/dist ]]; then
+              GO_CH=$(find sdk/go/dist -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | head -1 || true)
+            fi
+          fi
+          if [[ -z "${GO_CH}" || ! -x "sdk/go/dist/${GO_CH}/cli.sh" ]]; then
+            echo "::error::go CLI cli.sh missing for channel '${GO_CHANNEL}'" >&2
+            ls -laR sdk/go/dist || true
+            exit 1
+          fi
+          echo "Using go channel: ${GO_CH}"
+          # The harness drives policy setup with otdfctl. Point it at the
+          # installed peer (OTDFCTL_TAG; OTDFCTL_HEADS for harness revisions
+          # that predate it), not `go run otdfctl@latest`, whose module path
+          # stopped at v0.30.0 and can't create ML-KEM keys.
+          {
+            echo "GO_CH=${GO_CH}"
+            echo "OTDFCTL_TAG=${GO_CH}"
+            echo "OTDFCTL_HEADS=[\"${GO_CH}\"]"
+          } >> "$GITHUB_ENV"
+
       - run: uv sync
         working-directory: otdftests/xtest
 
@@ -306,26 +376,6 @@ jobs:
         run: |-
           set -euo pipefail
           mkdir -p test-results
-          GO_CH="${GO_CHANNEL}"
-          # go dist may be under tag (release install) or main (head). Prefer
-          # the channel from resolve-refs; fall back to whatever exists.
-          if [[ ! -x "sdk/go/dist/${GO_CH}/cli.sh" ]]; then
-            if [[ -x sdk/go/dist/main/cli.sh ]]; then
-              GO_CH=main
-            elif [[ -d sdk/go/dist ]]; then
-              GO_CH=$(find sdk/go/dist -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | head -1 || true)
-            else
-              echo "::error::go CLI not installed under sdk/go/dist (channel ${GO_CHANNEL})" >&2
-              ls -la sdk/go || true
-              exit 1
-            fi
-          fi
-          if [[ -z "${GO_CH}" || ! -x "sdk/go/dist/${GO_CH}/cli.sh" ]]; then
-            echo "::error::go CLI cli.sh missing for channel '${GO_CH}'" >&2
-            ls -laR sdk/go/dist || true
-            exit 1
-          fi
-          echo "Using go channel: ${GO_CH}"
           uv run pytest -n auto --dist loadscope \
             --html=test-results/opentdf-rs-xtest.html \
             --self-contained-html \
@@ -339,6 +389,31 @@ jobs:
             test_tdfs.py \
             | tee test-results/opentdf-rs-xtest.log
 
+      - name: Run PQ/T KEM xtest (rust × go, test_pqc.py)
+        working-directory: otdftests/xtest
+        env:
+          PLATFORM_DIR: "../../${{ steps.run-platform.outputs.platform-working-dir }}"
+          PLATFORM_LOG_FILE: "../../${{ steps.run-platform.outputs.platform-log-file }}"
+          PLATFORM_TAG: ${{ env.PLATFORM_TAG }}
+          SCHEMA_FILE: "manifest.schema.json"
+          OT_ROOT_KEY: ${{ steps.km-check.outputs.root_key }}
+          KAS_KM1_LOG_FILE: "../../${{ steps.kas-km1.outputs.log-file }}"
+          KAS_KM2_LOG_FILE: "../../${{ steps.kas-km2.outputs.log-file }}"
+        run: |-
+          set -euo pipefail
+          mkdir -p test-results
+          uv run pytest -n auto --dist loadscope \
+            --html=test-results/opentdf-rs-pqc.html \
+            --self-contained-html \
+            --junitxml=test-results/opentdf-rs-pqc.junit.xml \
+            --sdks-encrypt "rust@main go@${GO_CH}" \
+            --sdks-decrypt "rust@main go@${GO_CH}" \
+            --containers tdf \
+            --focus rust \
+            -ra -v \
+            test_pqc.py \
+            | tee test-results/opentdf-rs-pqc.log
+
       - name: Upload results
         if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -351,5 +426,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opentdf-rs-xtest-platform-logs
-          path: ${{ steps.run-platform.outputs.platform-log-file }}
+          path: |
+            ${{ steps.run-platform.outputs.platform-log-file }}
+            ${{ steps.kas-km1.outputs.log-file }}
+            ${{ steps.kas-km2.outputs.log-file }}
           if-no-files-found: ignore

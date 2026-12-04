@@ -586,6 +586,14 @@ impl KasClient {
         self.extract_nanotdf_key(&rewrap_response)
     }
 
+    /// Returns the unwrapped payload key ready for TDF decryption
+    ///
+    /// The session key is the one [`KasClient::session_key_type_for`] picks.
+    pub async fn rewrap_standard_tdf(&self, manifest: &TdfManifest) -> Result<Vec<u8>, KasError> {
+        self.rewrap_standard_tdf_with_session_key(manifest, Self::session_key_type_for(manifest))
+            .await
+    }
+
     /// The session key [`KasClient::rewrap_standard_tdf`] uses for `manifest`.
     ///
     /// It follows the first key access object, whose result is the one used:
@@ -606,15 +614,53 @@ impl KasClient {
         }
     }
 
-    /// Returns the unwrapped payload key ready for TDF decryption
+    /// Rewrap a Standard TDF with a chosen session key type.
     ///
-    /// The session key is the one [`KasClient::session_key_type_for`] picks.
-    pub async fn rewrap_standard_tdf(&self, manifest: &TdfManifest) -> Result<Vec<u8>, KasError> {
-        let session_key_type = Self::session_key_type_for(manifest);
+    /// Like [`KasClient::rewrap_standard_tdf`], but the caller picks the
+    /// session key the KAS wraps the DEK to: RSA-2048, ML-KEM-1024 (the KAS
+    /// answers with an `mlkem-wrapped` envelope) or EC P-256.
+    pub async fn rewrap_standard_tdf_with_session_key(
+        &self,
+        manifest: &TdfManifest,
+        session_key_type: KeyType,
+    ) -> Result<Vec<u8>, KasError> {
+        let indexes: Vec<usize> = (0..manifest.encryption_information.key_access.len()).collect();
+        self.rewrap_key_access_objects(manifest, &indexes, session_key_type)
+            .await
+    }
+
+    /// Rewrap one key access object of a Standard TDF at this client's KAS.
+    ///
+    /// Returns the key that object wraps: the payload key, or the object's
+    /// share when the payload key is split (see [`crate::key_split`]). Send
+    /// each object to the KAS its `url` names; this client always calls its
+    /// own configured endpoint.
+    pub async fn rewrap_key_access_object(
+        &self,
+        manifest: &TdfManifest,
+        index: usize,
+        session_key_type: KeyType,
+    ) -> Result<Vec<u8>, KasError> {
+        if index >= manifest.encryption_information.key_access.len() {
+            return Err(KasError::InvalidResponse {
+                reason: format!("no key access object at index {index}"),
+                expected: Some("an index into encryptionInformation.keyAccess".to_string()),
+            });
+        }
+        self.rewrap_key_access_objects(manifest, &[index], session_key_type)
+            .await
+    }
+
+    async fn rewrap_key_access_objects(
+        &self,
+        manifest: &TdfManifest,
+        indexes: &[usize],
+        session_key_type: KeyType,
+    ) -> Result<Vec<u8>, KasError> {
         let ephemeral_key_pair = EphemeralKeyPair::new(session_key_type)?;
 
         // Build the unsigned rewrap request
-        let unsigned_request = self.build_rewrap_request(manifest, &ephemeral_key_pair)?;
+        let unsigned_request = self.build_rewrap_request(manifest, indexes, &ephemeral_key_pair)?;
 
         // Create and sign JWT with the unsigned request
         let signed_request_token = self.sign_rewrap_request(&unsigned_request)?;
@@ -748,14 +794,19 @@ impl KasClient {
     fn build_rewrap_request(
         &self,
         manifest: &TdfManifest,
+        indexes: &[usize],
         ephemeral_key_pair: &EphemeralKeyPair,
     ) -> Result<UnsignedRewrapRequest, KasError> {
         // Convert manifest key access objects to KAS format
-        let key_access_wrappers: Vec<KeyAccessObjectWrapper> = manifest
-            .encryption_information
-            .key_access
+        let key_access_wrappers: Vec<KeyAccessObjectWrapper> = indexes
             .iter()
-            .enumerate()
+            .filter_map(|&idx| {
+                manifest
+                    .encryption_information
+                    .key_access
+                    .get(idx)
+                    .map(|kao| (idx, kao))
+            })
             .map(|(idx, kao)| {
                 // Decode wrapped key to ensure it's valid base64
                 let wrapped_key_bytes = BASE64
