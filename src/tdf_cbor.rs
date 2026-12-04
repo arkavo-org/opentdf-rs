@@ -44,6 +44,8 @@
 //! # fn main() {}
 //! ```
 
+#[cfg(feature = "kas-client")]
+use crate::manifest::inline_method_iv;
 use crate::manifest::{
     Assertion, EncryptionInformation, EncryptionMethod, IntegrityInformation,
     IntegrityInformationExt, KeyAccess, RootSignature, Segment,
@@ -1673,7 +1675,7 @@ impl TdfCborBuilder {
             method: EncryptionMethod {
                 algorithm: "AES-256-GCM".to_string(),
                 is_streamable: true,
-                iv: encrypted_payload.iv.clone(),
+                iv: inline_method_iv(&encrypted_payload)?,
             },
             integrity_information: integrity_info,
             policy: policy_b64,
@@ -1986,5 +1988,76 @@ mod tests {
             matches!(result, Err(EncryptionError::InvalidIvLength(0))),
             "expected InvalidIvLength(0), got {result:?}"
         );
+    }
+
+    /// `method.iv` is the 12-byte payload IV (TDF-CBOR schema `bstr .size 12`),
+    /// and the container still opens after a write and a read.
+    #[cfg(feature = "kas-client")]
+    #[test]
+    fn tdf_cbor_writes_12_byte_method_iv_and_decrypts() {
+        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
+        let (private_pem, public_pem) = generate_test_ec_key_pair();
+
+        let container = TdfCbor::encrypt(b"twelve byte iv")
+            .kas_url(&test_kas_url())
+            .kas_public_key(&public_pem)
+            .policy(policy)
+            .build()
+            .unwrap();
+        let iv_len = |c: &TdfCbor| {
+            BASE64
+                .decode(&c.manifest.encryption_information.method.iv)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(iv_len(&container), 12);
+
+        let kao = &container.manifest.encryption_information.key_access[0];
+        let dek = opentdf_crypto::unwrap_key_with_ec(
+            &private_pem,
+            &kao.wrapped_key,
+            kao.ephemeral_public_key.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(container.decrypt_with_key(&dek).unwrap(), b"twelve byte iv");
+
+        let reread = TdfCbor::from_bytes(&container.to_bytes().unwrap()).unwrap();
+        assert_eq!(iv_len(&reread), 12);
+        assert_eq!(reread.decrypt_with_key(&dek).unwrap(), b"twelve byte iv");
+    }
+
+    /// Files written before the fix carry `payload_iv || key_iv` (24 bytes) in
+    /// `method.iv`. They must still open.
+    #[cfg(feature = "kas-client")]
+    #[test]
+    fn tdf_cbor_opens_legacy_24_byte_method_iv() {
+        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
+        let (private_pem, public_pem) = generate_test_ec_key_pair();
+
+        let mut container = TdfCbor::encrypt(b"legacy iv")
+            .kas_url(&test_kas_url())
+            .kas_public_key(&public_pem)
+            .policy(policy)
+            .build()
+            .unwrap();
+
+        // What the old writer produced: the payload IV, then the key IV.
+        let method = &mut container.manifest.encryption_information.method;
+        let mut legacy = BASE64.decode(&method.iv).unwrap()[..12].to_vec();
+        legacy.extend_from_slice(&[0xA5; 12]);
+        method.iv = BASE64.encode(&legacy);
+
+        let reread = TdfCbor::from_bytes(&container.to_bytes().unwrap()).unwrap();
+        let info = &reread.manifest.encryption_information;
+        assert_eq!(BASE64.decode(&info.method.iv).unwrap().len(), 24);
+
+        let kao = &info.key_access[0];
+        let dek = opentdf_crypto::unwrap_key_with_ec(
+            &private_pem,
+            &kao.wrapped_key,
+            kao.ephemeral_public_key.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reread.decrypt_with_key(&dek).unwrap(), b"legacy iv");
     }
 }
