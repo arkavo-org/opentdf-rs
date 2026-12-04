@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-03
+
+ML-KEM-1024 content keys (CNSA 2.0), in the OpenTDF platform's `mlkem-wrapped` format.
+
+### Added
+
+- **`mlkem-wrapped` key access objects.** `Tdf::encrypt`, `Tdf::encrypt_file`, `TdfJson::encrypt` and `TdfCbor::encrypt` wrap the payload key with ML-KEM when `kas_public_key` is an ML-KEM `SubjectPublicKeyInfo` PEM (OID `id-alg-ml-kem-1024`), writing `type: "mlkem-wrapped"` and no ephemeral key. RSA (ZIP) and EC (JSON, CBOR) keys keep their existing wraps.
+- `kas_key_id` on the ZIP, JSON and CBOR encrypt builders, written as the key access object's `kid`. It is required with an ML-KEM KAS key, because the OpenTDF platform KAS refuses an `mlkem-wrapped` object without one.
+- `KasClient::rewrap_standard_tdf` asks for an ML-KEM-1024 session key (`KeyType::MlKem1024`) when the first key access object is `mlkem-wrapped`, and opens the `kasWrappedKey` envelope the KAS returns (empty `sessionPublicKey`). A mixed manifest whose first object is RSA-wrapped keeps the RSA session key, so an RSA-only KAS can still answer. `KasClient::session_key_type_for` returns the choice.
+- `opentdf_crypto::kem::mlkem`: the `MLKEMWrappedKey` DER envelope (`MlKemEnvelope`), ML-KEM `SubjectPublicKeyInfo` PEM/DER encoding, and `wrap_key_with_mlkem` / `unwrap_key_with_mlkem`; re-exported from `opentdf` (`kas-client`) as `wrap_key_with_mlkem` and `is_mlkem_public_key_pem`. `names_mlkem_algorithm_pem` tells an ML-KEM `PUBLIC KEY` PEM by its AlgorithmIdentifier alone; the encrypt builders use it, so a malformed ML-KEM KAS key fails with the ML-KEM error instead of falling through to RSA or EC.
+- `opentdf-crypto` `mlkem` feature: ML-KEM on aws-lc-rs without choosing the RSA backend (`aws-lc-provider` turns it on). `MlKemWrapper::public_key_from_private` reads `ek` from the FIPS 203 expanded key and checks it against the stored `H(ek)`.
+- `EncryptionError::KeyWrapError`, which `TdfJson::encrypt` returns with the reason when the ML-KEM wrap fails (for example an ML-KEM-768 KAS key).
+- `fetch_kas_mlkem_public_key_connect`: fetches the KAS `mlkem:1024` key and refuses anything else, so a KAS cannot downgrade the wrap.
+- `opentdf-kas` `mlkem` feature: `KasMlKemKeypair`, `mlkem_unwrap`, `mlkem_unwrap_with_decapsulate` (the private key stays in an HSM or KMS, for example AWS KMS `ML_KEM_1024` `Decapsulate`), `mlkem_unwrap_with_policy_binding` and `mlkem_rewrap_for_client` (a malformed client key is `InvalidPublicKey`).
+- `opentdf_protocol::key_access_type::MLKEM_WRAPPED`, `KeyAccess::new_mlkem_wrapped` / `is_mlkem_wrapped`, and `kas::algorithm::{MLKEM_768, MLKEM_1024}`. `KeyAccessObject::detect_algorithm` reads ML-KEM-768 or ML-KEM-1024 from the envelope's ciphertext length.
+- TDF-CBOR key access type enum value `2` = `mlkem-wrapped`.
+- Interop vectors with `github.com/opentdf/platform/lib/ocrypto` v0.14.0, unwrapped in both directions (`tests/mlkem_interop.rs`, `tests/interop/opentdf_platform_mlkem_vectors_test.go`), and an encrypt, KAS rewrap, decrypt test (`tests/mlkem_kas_roundtrip.rs`).
+- `xtest_cli` reports `mechanism-mlkem`, wraps to an ML-KEM KAS key given as `TDF_KAS_PUBLIC_KEY_PATH`, and fetches the KAS `mlkem:1024` key with `XT_WITH_MLKEM=true`.
+- `autoconfigure` (`kas-client`): looks up the KAS keys that attribute values map to and plans how the payload key is split across them, following the Go SDK's rules. It sends the access token only over HTTPS, or HTTP to a loopback host.
+- `key_split`: splits a payload key into XOR shares and recovers it from a manifest's key access objects, trying each alternative in a split.
+- `KasClient::rewrap_key_access_object` rewraps one key access object, and `KasClient::rewrap_standard_tdf_with_session_key` takes the session key type from the caller.
+- `xtest_cli` supports `autoconfigure`, `key_management` and `session-key-mlkem`: it encrypts to the keys its attributes map to, and sends each key access object to the KAS it names.
+
+### Changed
+
+- **Breaking:** `MlKemWrapper` now writes and reads the platform's `mlkem-wrapped` format: the ML-KEM shared secret keys AES-256-GCM directly (no HKDF, empty AAD) and the output is the DER `MLKEMWrappedKey` envelope. Keys wrapped by 0.21 to 0.23 (`ciphertext || nonce || ciphertext+tag` with HKDF and a parameter-set AAD) no longer unwrap; no TDF writer in this crate produced them. `HybridKem`, which composes `MlKemWrapper`, changes with it. `MlKemLevel::domain_label` is removed.
+- **Breaking:** `MlKemWrapper::default()` is ML-KEM-1024 (was ML-KEM-768).
+- **Breaking:** `kas::KeyType` and `kas::EphemeralKeyPair` gain ML-KEM variants, and `opentdf_crypto::EncryptionError` gains `KeyWrapError`.
+- **Breaking:** TDF-CBOR refuses a key access type with no enum value on encode, and an unknown enum value on decode. Both used to fall back to `wrapped` (0), which tells a KAS to unwrap the key the wrong way.
+- `opentdf-kas`: `verify_standard_policy_binding` moves to `policy_binding` and no longer needs the `rsa` feature. It is still re-exported at `opentdf_kas::unwrap::verify_standard_policy_binding`.
+- crates.io publish order is now protocol, crypto, kas, since `opentdf-kas` depends on `opentdf-crypto` for `mlkem`.
+
+### Known gaps
+
+- ML-KEM needs the OpenTDF platform's `mlkem_tdf_enabled` preview setting, which is off by default. Its KAS takes ML-KEM session keys from service v0.29.0, and accepts the policy bindings this crate writes from v0.30.0.
+- `TdfArchive::open_and_decrypt` and `decrypt_with_kas` can't open a TDF whose payload key is split. Use `key_split::unwrap_split_payload_key` with `KasClient::rewrap_key_access_object`.
+- Private keys are the FIPS 203 expanded form (3,168 bytes for ML-KEM-1024). The platform's PKCS#8 seed form (64 bytes) cannot be imported until aws-lc-rs exposes seed import.
+
 ## [0.23.0] — 2026-12-03
 
 ### Changed

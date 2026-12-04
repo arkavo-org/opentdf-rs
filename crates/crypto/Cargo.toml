@@ -72,7 +72,11 @@ default = []
 # RSA backend: aws-lc-rs (constant-time, recommended; links FIPS module only
 # when the application enables `aws-lc-rs/fips`)
 # Does NOT support wasm32 - use WebCrypto in browser environments
-aws-lc-provider = ["dep:aws-lc-rs", "dep:pem"]
+aws-lc-provider = ["mlkem", "dep:aws-lc-rs", "dep:pem"]
+
+# ML-KEM-768/1024 (FIPS 203) on aws-lc-rs, without choosing the RSA backend:
+# `rustcrypto-provider` builds keep RustCrypto RSA with this on.
+mlkem = ["dep:aws-lc-rs"]
 
 # RSA backend: RustCrypto (pure Rust, portable)
 # Uses rsa 0.10, which has the fix for RUSTSEC-2023-0071. It is not FIPS validated;

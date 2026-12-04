@@ -75,6 +75,17 @@ pub use kem::pqc::{
     HybridKem, HybridPrivateKey, HybridPublicKey, HybridWrappedKey, MlKemLevel, MlKemWrapper,
 };
 
+// ML-KEM direct key wrap (`mlkem-wrapped`) wire format - always available
+pub use kem::mlkem::{
+    KEY_TYPE_MLKEM_768, KEY_TYPE_MLKEM_1024, MLKEM_SHARED_SECRET_LEN, MLKEM_WRAPPED, MlKemEnvelope,
+    is_mlkem_public_key_pem, mlkem_public_key_from_pem, mlkem_public_key_from_spki_der,
+    mlkem_public_key_to_pem, mlkem_public_key_to_spki_der, names_mlkem_algorithm_pem,
+    open_dek_with_shared_secret, seal_dek_with_shared_secret,
+};
+
+#[cfg(feature = "mlkem")]
+pub use kem::pqc::{unwrap_key_with_mlkem, wrap_key_with_mlkem};
+
 #[cfg(all(
     feature = "kem-rsa",
     any(feature = "aws-lc-provider", feature = "rustcrypto-provider")

@@ -95,8 +95,13 @@ use crate::kas_dpop::{CONNECT_REWRAP_PROCEDURE, REWRAP_HTM};
 pub enum KeyType {
     /// Elliptic Curve (P-256) - used for NanoTDF
     EC,
-    /// RSA-2048 - used for Standard TDF (TDF3, ZTDF)
+    /// RSA-2048 - legacy session key for Standard TDF (TDF3, ZTDF)
     RSA,
+    /// ML-KEM-1024 (FIPS 203) - session key for `mlkem-wrapped` Standard TDF.
+    /// The KAS returns the DEK as an `mlkem-wrapped` envelope for this key
+    /// (`kasWrappedKey`, no `sessionPublicKey`), so the DEK never travels
+    /// under a classical key.
+    MlKem1024,
 }
 
 /// Ephemeral key pair for KAS communication
@@ -110,6 +115,13 @@ pub enum EphemeralKeyPair {
     RSA {
         /// aws-lc-rs RSA private key for decryption
         private_key: PrivateDecryptingKey,
+        public_key_pem: String,
+    },
+    #[cfg(feature = "kas-client")]
+    MlKem {
+        /// FIPS 203 expanded ML-KEM-1024 decapsulation key (zeroized on drop)
+        private_key: zeroize::Zeroizing<Vec<u8>>,
+        /// SubjectPublicKeyInfo PEM (`id-alg-ml-kem-1024`), sent as `clientPublicKey`
         public_key_pem: String,
     },
 }
@@ -166,6 +178,21 @@ impl EphemeralKeyPair {
                     public_key_pem,
                 })
             }
+            KeyType::MlKem1024 => {
+                let level = opentdf_crypto::MlKemLevel::Kem1024;
+                let (public_key, private_key) = opentdf_crypto::MlKemWrapper::new(level)
+                    .generate_keypair()
+                    .map_err(|e| KasError::CryptoError {
+                        operation: "ML-KEM_key_generation".to_string(),
+                        reason: e.to_string(),
+                    })?;
+                let public_key_pem = opentdf_crypto::mlkem_public_key_to_pem(level, &public_key)
+                    .map_err(|e| KasError::Pkcs8Error(e.to_string()))?;
+                Ok(EphemeralKeyPair::MlKem {
+                    private_key,
+                    public_key_pem,
+                })
+            }
         }
     }
 
@@ -174,6 +201,7 @@ impl EphemeralKeyPair {
         match self {
             EphemeralKeyPair::EC { public_key_pem, .. } => public_key_pem,
             EphemeralKeyPair::RSA { public_key_pem, .. } => public_key_pem,
+            EphemeralKeyPair::MlKem { public_key_pem, .. } => public_key_pem,
         }
     }
 }
@@ -559,12 +587,84 @@ impl KasClient {
     }
 
     /// Returns the unwrapped payload key ready for TDF decryption
+    ///
+    /// The session key is the one [`KasClient::session_key_type_for`] picks.
     pub async fn rewrap_standard_tdf(&self, manifest: &TdfManifest) -> Result<Vec<u8>, KasError> {
-        // Generate RSA ephemeral key pair for Standard TDF
-        let ephemeral_key_pair = EphemeralKeyPair::new(KeyType::RSA)?;
+        self.rewrap_standard_tdf_with_session_key(manifest, Self::session_key_type_for(manifest))
+            .await
+    }
+
+    /// The session key [`KasClient::rewrap_standard_tdf`] uses for `manifest`.
+    ///
+    /// It follows the first key access object: an `mlkem-wrapped` object gets
+    /// an ML-KEM-1024 session key, so the KAS returns the DEK under ML-KEM
+    /// too; anything else keeps the RSA-2048 session key. Deciding on any
+    /// object instead would send an ML-KEM session key to an RSA-only KAS when
+    /// a later object is `mlkem-wrapped`.
+    ///
+    /// The OpenTDF platform KAS takes ML-KEM session keys from service v0.29.0,
+    /// with its `mlkem_tdf_enabled` preview setting on. For an older KAS, pass
+    /// [`KeyType::RSA`] to [`KasClient::rewrap_standard_tdf_with_session_key`].
+    pub fn session_key_type_for(manifest: &TdfManifest) -> KeyType {
+        if manifest
+            .encryption_information
+            .key_access
+            .first()
+            .is_some_and(|kao| kao.is_mlkem_wrapped())
+        {
+            KeyType::MlKem1024
+        } else {
+            KeyType::RSA
+        }
+    }
+
+    /// Rewrap a Standard TDF with a chosen session key type.
+    ///
+    /// Like [`KasClient::rewrap_standard_tdf`], but the caller picks the
+    /// session key the KAS wraps the DEK to: RSA-2048, ML-KEM-1024 (the KAS
+    /// answers with an `mlkem-wrapped` envelope) or EC P-256.
+    pub async fn rewrap_standard_tdf_with_session_key(
+        &self,
+        manifest: &TdfManifest,
+        session_key_type: KeyType,
+    ) -> Result<Vec<u8>, KasError> {
+        let indexes: Vec<usize> = (0..manifest.encryption_information.key_access.len()).collect();
+        self.rewrap_key_access_objects(manifest, &indexes, session_key_type)
+            .await
+    }
+
+    /// Rewrap one key access object of a Standard TDF at this client's KAS.
+    ///
+    /// Returns the key that object wraps: the payload key, or the object's
+    /// share when the payload key is split (see [`crate::key_split`]). Send
+    /// each object to the KAS its `url` names; this client always calls its
+    /// own configured endpoint.
+    pub async fn rewrap_key_access_object(
+        &self,
+        manifest: &TdfManifest,
+        index: usize,
+        session_key_type: KeyType,
+    ) -> Result<Vec<u8>, KasError> {
+        if index >= manifest.encryption_information.key_access.len() {
+            return Err(KasError::InvalidResponse {
+                reason: format!("no key access object at index {index}"),
+                expected: Some("an index into encryptionInformation.keyAccess".to_string()),
+            });
+        }
+        self.rewrap_key_access_objects(manifest, &[index], session_key_type)
+            .await
+    }
+
+    async fn rewrap_key_access_objects(
+        &self,
+        manifest: &TdfManifest,
+        indexes: &[usize],
+        session_key_type: KeyType,
+    ) -> Result<Vec<u8>, KasError> {
+        let ephemeral_key_pair = EphemeralKeyPair::new(session_key_type)?;
 
         // Build the unsigned rewrap request
-        let unsigned_request = self.build_rewrap_request(manifest, &ephemeral_key_pair)?;
+        let unsigned_request = self.build_rewrap_request(manifest, indexes, &ephemeral_key_pair)?;
 
         // Create and sign JWT with the unsigned request
         let signed_request_token = self.sign_rewrap_request(&unsigned_request)?;
@@ -698,14 +798,19 @@ impl KasClient {
     fn build_rewrap_request(
         &self,
         manifest: &TdfManifest,
+        indexes: &[usize],
         ephemeral_key_pair: &EphemeralKeyPair,
     ) -> Result<UnsignedRewrapRequest, KasError> {
         // Convert manifest key access objects to KAS format
-        let key_access_wrappers: Vec<KeyAccessObjectWrapper> = manifest
-            .encryption_information
-            .key_access
+        let key_access_wrappers: Vec<KeyAccessObjectWrapper> = indexes
             .iter()
-            .enumerate()
+            .filter_map(|&idx| {
+                manifest
+                    .encryption_information
+                    .key_access
+                    .get(idx)
+                    .map(|kao| (idx, kao))
+            })
             .map(|(idx, kao)| {
                 // Decode wrapped key to ensure it's valid base64
                 let wrapped_key_bytes = BASE64
@@ -984,6 +1089,18 @@ impl KasClient {
 
                 Ok(plaintext_slice.to_vec())
             }
+            EphemeralKeyPair::MlKem { private_key, .. } => {
+                // ML-KEM session key: the KAS returned the DEK as an
+                // `mlkem-wrapped` envelope to our ML-KEM-1024 key (opentdf/platform
+                // `Provider.tdf3Rewrap` with an ML-KEM `clientPublicKey`).
+                use opentdf_crypto::kem::KeyEncapsulation;
+                opentdf_crypto::MlKemWrapper::new(opentdf_crypto::MlKemLevel::Kem1024)
+                    .unwrap(&wrapped_key.to_vec(), private_key)
+                    .map_err(|e| KasError::UnwrapError {
+                        algorithm: "ML-KEM-1024".to_string(),
+                        reason: e.to_string(),
+                    })
+            }
             EphemeralKeyPair::EC { private_key, .. } => {
                 // EC/ECDH unwrap (EC client key) — sessionPublicKey is required.
                 // (RSA/Standard TDF may pass empty string; EC must not.)
@@ -1061,6 +1178,40 @@ impl KasClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_key_follows_the_first_key_access_object() {
+        use crate::manifest::KeyAccess;
+        let mut rsa_first =
+            TdfManifest::new("0.payload".to_string(), "https://rsa.kas".to_string());
+        rsa_first
+            .encryption_information
+            .key_access
+            .push(KeyAccess::new_mlkem_wrapped(
+                "https://mlkem.kas".to_string(),
+            ));
+        assert!(matches!(
+            KasClient::session_key_type_for(&rsa_first),
+            KeyType::RSA
+        ));
+
+        let mut mlkem_first =
+            TdfManifest::new("0.payload".to_string(), "https://rsa.kas".to_string());
+        mlkem_first.encryption_information.key_access.insert(
+            0,
+            KeyAccess::new_mlkem_wrapped("https://mlkem.kas".to_string()),
+        );
+        assert!(matches!(
+            KasClient::session_key_type_for(&mlkem_first),
+            KeyType::MlKem1024
+        ));
+
+        let rsa_only = TdfManifest::new("0.payload".to_string(), "https://rsa.kas".to_string());
+        assert!(matches!(
+            KasClient::session_key_type_for(&rsa_only),
+            KeyType::RSA
+        ));
+    }
 
     #[test]
     fn test_ephemeral_key_pair_generation() {

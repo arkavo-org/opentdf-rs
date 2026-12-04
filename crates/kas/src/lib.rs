@@ -5,12 +5,15 @@
 //! - RSA-2048 keypair management for Standard TDF
 //! - ECDH key agreement and rewrap for NanoTDF
 //! - RSA-OAEP unwrap and rewrap for Standard TDF
+//! - ML-KEM-1024 (`mlkem-wrapped`) unwrap and rewrap for Standard TDF, with
+//!   the private key in process or behind an HSM/KMS decapsulate call
 //! - NanoTDF version detection and salt computation
 //!
 //! # Features
 //!
 //! - `ec` (default): EC P-256 support for NanoTDF
 //! - `rsa`: RSA-2048 support for Standard TDF
+//! - `mlkem`: ML-KEM-768/1024 support for Standard TDF (aws-lc-rs)
 //!
 //! # Example
 //!
@@ -35,6 +38,7 @@
 
 pub mod error;
 pub mod keypair;
+pub mod policy_binding;
 pub mod rewrap;
 pub mod salt;
 pub mod types;
@@ -61,11 +65,17 @@ pub use salt::{
 pub use types::{KeyAccessObject, KeyAlgorithm, KeyInfo, RewrapResult};
 
 // Re-export unwrap functions
+pub use policy_binding::verify_standard_policy_binding;
+#[cfg(feature = "mlkem")]
+pub use unwrap::{
+    KasMlKemKeypair, client_public_key_level, is_mlkem_public_key_pem, mlkem_rewrap_for_client,
+    mlkem_unwrap, mlkem_unwrap_with_decapsulate, mlkem_unwrap_with_policy_binding,
+};
 pub use unwrap::{
     custom_ecdh, ec_unwrap, ec_unwrap_with_keyed_policy_binding, ec_unwrap_with_policy_binding,
 };
 #[cfg(feature = "rsa")]
-pub use unwrap::{rsa_unwrap, rsa_unwrap_with_policy_binding, verify_standard_policy_binding};
+pub use unwrap::{rsa_unwrap, rsa_unwrap_with_policy_binding};
 
 // Re-export underlying crypto libraries for advanced use cases
 pub use p256;

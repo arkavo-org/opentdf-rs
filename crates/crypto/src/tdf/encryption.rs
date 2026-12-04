@@ -27,6 +27,10 @@ pub enum EncryptionError {
     #[error("Key generation failed")]
     KeyGenerationError,
 
+    /// Wrapping the payload key to the KAS public key failed, with the reason.
+    #[error("Key wrap failed: {0}")]
+    KeyWrapError(String),
+
     #[error("Invalid key length")]
     InvalidKeyLength,
 

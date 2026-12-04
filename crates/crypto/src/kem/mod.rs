@@ -11,6 +11,7 @@ pub mod rsa;
 #[cfg(feature = "kem-ec")]
 pub mod ec;
 
+pub mod mlkem;
 pub mod pqc;
 
 /// KEM-related errors

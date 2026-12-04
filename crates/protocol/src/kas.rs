@@ -178,6 +178,31 @@ pub mod algorithm {
     pub const EC_P384: &str = "ec:secp384r1";
     /// EC P-521 algorithm for ECIES key wrapping
     pub const EC_P521: &str = "ec:secp521r1";
+    /// ML-KEM-768 (FIPS 203) direct key wrap
+    pub const MLKEM_768: &str = "mlkem:768";
+    /// ML-KEM-1024 (FIPS 203, CNSA 2.0) direct key wrap
+    pub const MLKEM_1024: &str = "mlkem:1024";
+}
+
+/// The ML-KEM parameter set of an `mlkem-wrapped` key, read from the length
+/// of the ciphertext in its DER `MLKEMWrappedKey` envelope (`[0]` holds 1,088
+/// bytes for ML-KEM-768, 1,568 for ML-KEM-1024). Anything unreadable is
+/// reported as ML-KEM-1024, the only level new content is wrapped to.
+fn mlkem_algorithm_of(wrapped_key_b64: &str) -> &'static str {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    const MLKEM_768_CIPHERTEXT_LEN: usize = 1088;
+    let Ok(der) = STANDARD.decode(wrapped_key_b64) else {
+        return algorithm::MLKEM_1024;
+    };
+    // SEQUENCE (0x30 0x82 len len), then [0] (0x80 0x82 len len) ciphertext
+    match der.get(..8) {
+        Some([0x30, 0x82, _, _, 0x80, 0x82, hi, lo])
+            if usize::from(*hi) << 8 | usize::from(*lo) == MLKEM_768_CIPHERTEXT_LEN =>
+        {
+            algorithm::MLKEM_768
+        }
+        _ => algorithm::MLKEM_1024,
+    }
 }
 
 impl KeyAccessObject {
@@ -186,6 +211,8 @@ impl KeyAccessObject {
         use crate::manifest::key_access_type;
         if self.key_type == key_access_type::EC_WRAPPED {
             algorithm::EC_P256 // Default to P-256 for EC wrapping
+        } else if self.key_type == key_access_type::MLKEM_WRAPPED {
+            mlkem_algorithm_of(&self.wrapped_key)
         } else {
             algorithm::RSA_2048
         }
@@ -201,6 +228,12 @@ impl KeyAccessObject {
     pub fn is_rsa_wrapped(&self) -> bool {
         use crate::manifest::key_access_type;
         self.key_type == key_access_type::WRAPPED
+    }
+
+    /// Check if this key access uses ML-KEM wrapping
+    pub fn is_mlkem_wrapped(&self) -> bool {
+        use crate::manifest::key_access_type;
+        self.key_type == key_access_type::MLKEM_WRAPPED
     }
 }
 
@@ -346,5 +379,43 @@ impl From<KeyAccessObject> for KeyAccess {
             schema_version: Some("1.0".to_string()),
             ephemeral_public_key: kao.ephemeral_public_key,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    fn mlkem_kao(ciphertext_len: usize) -> KeyAccessObject {
+        // MLKEMWrappedKey: SEQUENCE { [0] ciphertext, [1] AES-GCM(DEK) (60 bytes) }
+        let content_len = 4 + ciphertext_len + 2 + 60;
+        let mut der = vec![0x30, 0x82, (content_len >> 8) as u8, content_len as u8];
+        der.extend([
+            0x80,
+            0x82,
+            (ciphertext_len >> 8) as u8,
+            ciphertext_len as u8,
+        ]);
+        der.extend(vec![0xAA; ciphertext_len]);
+        der.extend([0x81, 60]);
+        der.extend([0xBB; 60]);
+        serde_json::from_value(serde_json::json!({
+            "type": "mlkem-wrapped",
+            "url": "https://kas.example.com",
+            "protocol": "kas",
+            "wrappedKey": STANDARD.encode(der),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn detect_algorithm_reads_the_mlkem_level_from_the_envelope() {
+        assert_eq!(mlkem_kao(1088).detect_algorithm(), algorithm::MLKEM_768);
+        assert_eq!(mlkem_kao(1568).detect_algorithm(), algorithm::MLKEM_1024);
+
+        let mut unreadable = mlkem_kao(1568);
+        unreadable.wrapped_key = "not base64!".to_string();
+        assert_eq!(unreadable.detect_algorithm(), algorithm::MLKEM_1024);
     }
 }

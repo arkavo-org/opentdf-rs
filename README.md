@@ -403,6 +403,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+#### ML-KEM-1024 KAS keys (post-quantum)
+
+Give the encrypt builder the KAS's ML-KEM-1024 public key and the payload key
+is wrapped with ML-KEM in the OpenTDF platform's `mlkem-wrapped` format.
+`decrypt_with_kas` then asks the KAS for an ML-KEM-1024 session key, so no
+step of the key path uses RSA or ECDH. The builder needs the key's `kid` too.
+
+The OpenTDF platform must run service v0.30.0 or later with its
+`mlkem_tdf_enabled` preview setting on.
+
+```rust,no_run
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let http = opentdf::kas_key::build_kas_key_http_client()?;
+let kas_key = opentdf::fetch_kas_mlkem_public_key_connect(
+    "https://platform.example.com/kas.AccessService/PublicKey",
+    &http,
+)
+.await?;
+let tdf = opentdf::Tdf::encrypt(b"secret".to_vec())
+    .kas_url("https://platform.example.com/kas")
+    .kas_public_key(kas_key.public_key)
+    .kas_key_id(kas_key.kid)
+    .policy(opentdf::Policy::new("6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90".into(), vec![], vec![]))
+    .to_bytes()?;
+# Ok(())
+# }
+```
+
 #### Agent caller key (DPoP)
 
 An agent whose access token names its own key in `cnf` rewraps with proof of possession:
@@ -483,7 +511,7 @@ TDF files created by spec-compliant SDKs (Go, Rust) can be decrypted across plat
 OpenTDF-RS uses industry-standard cryptographic primitives:
 
 - **Symmetric Encryption**: AES-256-GCM (Authenticated Encryption with Associated Data)
-- **Key Wrapping (TDF)**: RSA-2048 with OAEP padding
+- **Key Wrapping (TDF)**: ML-KEM-1024 (`mlkem-wrapped`, CNSA 2.0) when the KAS key is ML-KEM; RSA-2048 with OAEP padding otherwise
 - **Key Agreement (NanoTDF)**: ECDH with P-256 curve + HKDF-SHA256
 - **Policy Binding**: HMAC-SHA256
 - **JWT Signing**: ES256 (ECDSA with P-256)
