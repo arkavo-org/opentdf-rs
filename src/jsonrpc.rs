@@ -871,11 +871,13 @@ impl TdfJsonRpcBuilder {
     /// This encrypts the data and creates a complete envelope ready for
     /// transmission over JSON-RPC protocols.
     pub fn build(self) -> Result<TdfJsonRpc, EncryptionError> {
+        self.build_with(TdfEncryption::new()?)
+    }
+
+    /// `build` with the caller's encryption state, so a test keeps the payload key.
+    fn build_with(self, tdf_encryption: TdfEncryption) -> Result<TdfJsonRpc, EncryptionError> {
         let kas_url = self.kas_url.ok_or(EncryptionError::KeyGenerationError)?;
         let policy = self.policy.ok_or(EncryptionError::KeyGenerationError)?;
-
-        // Create TdfEncryption instance
-        let tdf_encryption = TdfEncryption::new()?;
 
         // Encrypt the data
         let encrypted_payload = tdf_encryption.encrypt(&self.data)?;
@@ -1846,36 +1848,27 @@ mod tests {
         assert_eq!(envelope.decrypt_with_key(&dek).unwrap(), b"legacy iv");
     }
 
-    /// The JSON-RPC writer gives 12 bytes too. Its payload key is not
-    /// recoverable through the public API, so a wrong key stands in: the
-    /// reader accepts the IV and fails only at the AEAD check, and still does
-    /// so for a 24-byte legacy value.
+    /// The JSON-RPC writer gives 12 bytes too, and the container opens with the
+    /// payload key, with a 12-byte value and with a 24-byte legacy one.
     #[test]
-    fn tdf_json_rpc_writes_12_byte_method_iv() {
+    fn tdf_json_rpc_writes_12_byte_method_iv_and_decrypts() {
         let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
+        let tdf_encryption = TdfEncryption::new().unwrap();
+        let payload_key = tdf_encryption.payload_key().to_vec();
 
         let mut envelope = TdfJsonRpc::encrypt(b"rpc iv")
             .kas_url(&test_kas_url())
             .policy(policy)
-            .build()
+            .build_with(tdf_encryption)
             .unwrap();
         assert_eq!(method_iv_len(&envelope.manifest.encryption_information), 12);
+        assert_eq!(envelope.decrypt_with_key(&payload_key).unwrap(), b"rpc iv");
 
-        let wrong_key = TdfEncryption::new().unwrap();
-        let result = envelope.decrypt_with_key(wrong_key.payload_key());
-        assert!(
-            matches!(result, Err(EncryptionError::AeadError(_))),
-            "{result:?}"
-        );
-
+        // What the old writer produced: the payload IV, then the key IV.
         let method = &mut envelope.manifest.encryption_information.method;
-        let mut legacy = BASE64.decode(&method.iv).unwrap()[..12].to_vec();
+        let mut legacy = BASE64.decode(&method.iv).unwrap();
         legacy.extend_from_slice(&[0xA5; 12]);
         method.iv = BASE64.encode(&legacy);
-        let result = envelope.decrypt_with_key(wrong_key.payload_key());
-        assert!(
-            matches!(result, Err(EncryptionError::AeadError(_))),
-            "{result:?}"
-        );
+        assert_eq!(envelope.decrypt_with_key(&payload_key).unwrap(), b"rpc iv");
     }
 }

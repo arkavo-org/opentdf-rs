@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- TDF-JSON and TDF-CBOR (`TdfJson::encrypt`, `TdfJsonRpc::encrypt`, `TdfCbor::encrypt`) write the 12-byte payload IV to `encryptionInformation.method.iv`, as TDF-JSON §3.1 and the TDF-CBOR schema (`bstr .size 12`) require. They wrote 24 bytes, `payload_iv || key_iv`; the key IV belongs to an encrypted key these containers do not store. Readers still take the first 12 bytes of a longer value, so files already written open as before. Archive TDFs and `EncryptedPayload.iv` are unchanged.
+- TDF-JSON and TDF-CBOR (`TdfJson::encrypt`, `TdfJsonRpc::encrypt`, `TdfCbor::encrypt`) write the 12-byte payload IV to `encryptionInformation.method.iv`, as TDF-JSON §3.1 and the TDF-CBOR schema (`bstr .size 12`) require. They wrote 24 bytes, `payload_iv || key_iv`; the key IV is the nonce of an `encrypted_key` that nothing in these containers can open. Readers still take the first 12 bytes of a longer value, so files already written open as before. Archive TDFs and `EncryptedPayload.iv` are unchanged.
 
 ## [0.24.0] — 2026-12-03
 

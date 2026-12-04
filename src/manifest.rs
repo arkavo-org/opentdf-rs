@@ -58,9 +58,10 @@ const PAYLOAD_IV_LENGTH: usize = 12;
 /// The `method.iv` value for an inline (TDF-JSON or TDF-CBOR) container: the
 /// 12-byte payload IV, base64.
 ///
-/// `TdfEncryption::encrypt` returns `payload_iv || key_iv`. The `key_iv` belongs
-/// to its `encrypted_key`, which these containers do not store, and the drafts
-/// call for a 12-byte IV.
+/// `TdfEncryption::encrypt` returns `payload_iv || key_iv`. The `key_iv` is the
+/// nonce of its `encrypted_key`, which nothing in these containers can open (the
+/// policy key never leaves the encrypt call), and the drafts call for a 12-byte
+/// IV.
 pub(crate) fn inline_method_iv(encrypted: &EncryptedPayload) -> Result<String, EncryptionError> {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
