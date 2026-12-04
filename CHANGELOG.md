@@ -9,8 +9,8 @@ ML-KEM-1024 content keys (CNSA 2.0), in the OpenTDF platform's `mlkem-wrapped` f
 ### Added
 
 - **`mlkem-wrapped` key access objects.** `Tdf::encrypt`, `Tdf::encrypt_file`, `TdfJson::encrypt` and `TdfCbor::encrypt` wrap the payload key with ML-KEM when `kas_public_key` is an ML-KEM `SubjectPublicKeyInfo` PEM (OID `id-alg-ml-kem-1024`), writing `type: "mlkem-wrapped"` and no ephemeral key. RSA (ZIP) and EC (JSON, CBOR) keys keep their existing wraps.
-- `kas_key_id` on the ZIP, JSON and CBOR encrypt builders, written as the key access object's `kid`.
-- `KasClient::rewrap_standard_tdf` asks for an ML-KEM-1024 session key (`KeyType::MlKem1024`) when the first key access object, whose result it uses, is `mlkem-wrapped`, and opens the `entityWrappedKey` envelope the KAS returns (empty `sessionPublicKey`). A mixed manifest whose first object is RSA-wrapped keeps the RSA session key, so an RSA-only KAS can still answer. `KasClient::session_key_type_for` returns the choice.
+- `kas_key_id` on the ZIP, JSON and CBOR encrypt builders, written as the key access object's `kid`. It is required with an ML-KEM KAS key, because the OpenTDF platform KAS refuses an `mlkem-wrapped` object without one.
+- `KasClient::rewrap_standard_tdf` asks for an ML-KEM-1024 session key (`KeyType::MlKem1024`) when the first key access object is `mlkem-wrapped`, and opens the `kasWrappedKey` envelope the KAS returns (empty `sessionPublicKey`). A mixed manifest whose first object is RSA-wrapped keeps the RSA session key, so an RSA-only KAS can still answer. `KasClient::session_key_type_for` returns the choice.
 - `opentdf_crypto::kem::mlkem`: the `MLKEMWrappedKey` DER envelope (`MlKemEnvelope`), ML-KEM `SubjectPublicKeyInfo` PEM/DER encoding, and `wrap_key_with_mlkem` / `unwrap_key_with_mlkem`; re-exported from `opentdf` (`kas-client`) as `wrap_key_with_mlkem` and `is_mlkem_public_key_pem`. `names_mlkem_algorithm_pem` tells an ML-KEM `PUBLIC KEY` PEM by its AlgorithmIdentifier alone; the encrypt builders use it, so a malformed ML-KEM KAS key fails with the ML-KEM error instead of falling through to RSA or EC.
 - `opentdf-crypto` `mlkem` feature: ML-KEM on aws-lc-rs without choosing the RSA backend (`aws-lc-provider` turns it on). `MlKemWrapper::public_key_from_private` reads `ek` from the FIPS 203 expanded key and checks it against the stored `H(ek)`.
 - `EncryptionError::KeyWrapError`, which `TdfJson::encrypt` returns with the reason when the ML-KEM wrap fails (for example an ML-KEM-768 KAS key).
@@ -36,6 +36,7 @@ ML-KEM-1024 content keys (CNSA 2.0), in the OpenTDF platform's `mlkem-wrapped` f
 
 ### Known gaps
 
+- ML-KEM needs the OpenTDF platform's `mlkem_tdf_enabled` preview setting, which is off by default. Its KAS takes ML-KEM session keys from service v0.29.0, and accepts the policy bindings this crate writes from v0.30.0.
 - `TdfArchive::open_and_decrypt` and `decrypt_with_kas` can't open a TDF whose payload key is split. Use `key_split::unwrap_split_payload_key` with `KasClient::rewrap_key_access_object`.
 - Private keys are the FIPS 203 expanded form (3,168 bytes for ML-KEM-1024). The platform's PKCS#8 seed form (64 bytes) cannot be imported until aws-lc-rs exposes seed import.
 

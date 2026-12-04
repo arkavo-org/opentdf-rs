@@ -185,8 +185,8 @@ impl TdfEncryptBuilder {
     }
 
     /// Set the KAS key identifier (`kid`) written into the key access object,
-    /// so the KAS can find the private key for the wrap. Set it to the KAS's
-    /// `kid` for its ML-KEM-1024 key.
+    /// so the KAS can find the private key for the wrap. Required with an
+    /// ML-KEM KAS key: set it to the KAS's `kid` for that key.
     #[must_use]
     pub fn kas_key_id(mut self, kid: impl Into<String>) -> Self {
         self.kas_key_id = Some(kid.into());
@@ -282,6 +282,12 @@ impl TdfEncryptBuilder {
                             ),
                             source: Some(Box::new(e)),
                         })?;
+                // A KAS refuses an `mlkem-wrapped` object that names no key.
+                if key_access.kid.as_deref().is_none_or(str::is_empty) {
+                    return Err(TdfError::MissingRequiredField {
+                        field: "kas_key_id",
+                    });
+                }
                 key_access.access_type =
                     opentdf_protocol::key_access_type::MLKEM_WRAPPED.to_string();
             } else {

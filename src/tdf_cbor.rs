@@ -1537,6 +1537,7 @@ impl TdfCborBuilder {
     }
 
     /// Set the KAS key identifier (`kid`) written into the key access object.
+    /// Required with an ML-KEM KAS key.
     #[must_use]
     pub fn kas_key_id(mut self, kid: &str) -> Self {
         self.kas_key_id = Some(kid.to_string());
@@ -1603,6 +1604,10 @@ impl TdfCborBuilder {
             if opentdf_crypto::names_mlkem_algorithm_pem(&kas_pem) {
                 let wrapped = opentdf_crypto::wrap_key_with_mlkem(&kas_pem, payload_key)
                     .map_err(|e| TdfCborError::EncodingError(format!("ML-KEM wrap failed: {e}")))?;
+                // A KAS refuses an `mlkem-wrapped` object that names no key.
+                if self.kas_key_id.as_deref().is_none_or(str::is_empty) {
+                    return Err(TdfCborError::MissingField("kas_key_id".to_string()));
+                }
                 ("mlkem-wrapped", wrapped, None)
             } else {
                 let ec_result = opentdf_crypto::wrap_key_with_ec(&kas_pem, payload_key)

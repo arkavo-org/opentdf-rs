@@ -99,7 +99,7 @@ pub enum KeyType {
     RSA,
     /// ML-KEM-1024 (FIPS 203) - session key for `mlkem-wrapped` Standard TDF.
     /// The KAS returns the DEK as an `mlkem-wrapped` envelope for this key
-    /// (`entityWrappedKey`, no `sessionPublicKey`), so the DEK never travels
+    /// (`kasWrappedKey`, no `sessionPublicKey`), so the DEK never travels
     /// under a classical key.
     MlKem1024,
 }
@@ -596,11 +596,15 @@ impl KasClient {
 
     /// The session key [`KasClient::rewrap_standard_tdf`] uses for `manifest`.
     ///
-    /// It follows the first key access object, whose result is the one used:
-    /// an `mlkem-wrapped` object gets an ML-KEM-1024 session key, so the KAS
-    /// returns the DEK under ML-KEM too; anything else keeps the RSA-2048
-    /// session key. Deciding on any object instead would send an ML-KEM
-    /// session key to an RSA-only KAS when a later object is `mlkem-wrapped`.
+    /// It follows the first key access object: an `mlkem-wrapped` object gets
+    /// an ML-KEM-1024 session key, so the KAS returns the DEK under ML-KEM
+    /// too; anything else keeps the RSA-2048 session key. Deciding on any
+    /// object instead would send an ML-KEM session key to an RSA-only KAS when
+    /// a later object is `mlkem-wrapped`.
+    ///
+    /// The OpenTDF platform KAS takes ML-KEM session keys from service v0.29.0,
+    /// with its `mlkem_tdf_enabled` preview setting on. For an older KAS, pass
+    /// [`KeyType::RSA`] to [`KasClient::rewrap_standard_tdf_with_session_key`].
     pub fn session_key_type_for(manifest: &TdfManifest) -> KeyType {
         if manifest
             .encryption_information

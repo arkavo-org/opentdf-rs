@@ -116,7 +116,7 @@ async fn standard_tdf_round_trips_through_an_mlkem_kas() {
                     "results": [{
                         "keyAccessObjectId": "kao-0",
                         "status": "permit",
-                        "entityWrappedKey": BASE64.encode(entity_wrapped)
+                        "kasWrappedKey": BASE64.encode(entity_wrapped)
                     }]
                 }],
                 "sessionPublicKey": ""
@@ -238,6 +238,63 @@ fn tdf_cbor_wraps_to_an_mlkem_kas_key_and_keeps_the_type() {
 
     let dek = opentdf_kas::mlkem_unwrap(&BASE64.decode(&kao.wrapped_key).unwrap(), &kas).unwrap();
     assert_eq!(decoded.decrypt_with_key(&dek).unwrap(), PLAINTEXT);
+}
+
+// The OpenTDF platform KAS refuses an `mlkem-wrapped` key access object whose
+// `kid` is missing or empty, so writing one makes a TDF nobody can decrypt.
+
+#[test]
+fn zip_encrypt_to_an_mlkem_key_requires_a_key_id() {
+    let kas = KasMlKemKeypair::generate(MlKemLevel::Kem1024).unwrap();
+    let encrypt = || {
+        Tdf::encrypt(PLAINTEXT.to_vec())
+            .kas_url("https://kas.example.com")
+            .kas_public_key(kas.public_key_pem())
+            .policy(policy())
+    };
+    for result in [encrypt().to_bytes(), encrypt().kas_key_id("").to_bytes()] {
+        assert!(matches!(
+            result,
+            Err(opentdf::TdfError::MissingRequiredField {
+                field: "kas_key_id"
+            })
+        ));
+    }
+}
+
+#[test]
+fn tdf_json_encrypt_to_an_mlkem_key_requires_a_key_id() {
+    let kas = KasMlKemKeypair::generate(MlKemLevel::Kem1024).unwrap();
+    let encrypt = || {
+        opentdf::jsonrpc::TdfJson::encrypt(PLAINTEXT)
+            .kas_url("https://kas.example.com")
+            .kas_public_key(kas.public_key_pem())
+            .policy(policy())
+    };
+    for result in [encrypt().build(), encrypt().kas_key_id("").build()] {
+        assert!(matches!(
+            result,
+            Err(opentdf_crypto::EncryptionError::KeyWrapError(_))
+        ));
+    }
+}
+
+#[cfg(feature = "cbor")]
+#[test]
+fn tdf_cbor_encrypt_to_an_mlkem_key_requires_a_key_id() {
+    let kas = KasMlKemKeypair::generate(MlKemLevel::Kem1024).unwrap();
+    let encrypt = || {
+        opentdf::tdf_cbor::TdfCbor::encrypt(PLAINTEXT)
+            .kas_url("https://kas.example.com")
+            .kas_public_key(kas.public_key_pem())
+            .policy(policy())
+    };
+    for result in [encrypt().build(), encrypt().kas_key_id("").build()] {
+        assert!(matches!(
+            result,
+            Err(opentdf::tdf_cbor::TdfCborError::MissingField(_))
+        ));
+    }
 }
 
 #[tokio::test]

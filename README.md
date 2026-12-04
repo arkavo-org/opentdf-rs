@@ -408,7 +408,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Give the encrypt builder the KAS's ML-KEM-1024 public key and the payload key
 is wrapped with ML-KEM in the OpenTDF platform's `mlkem-wrapped` format.
 `decrypt_with_kas` then asks the KAS for an ML-KEM-1024 session key, so no
-step of the key path uses RSA or ECDH.
+step of the key path uses RSA or ECDH. The builder needs the key's `kid` too.
+
+The OpenTDF platform must run service v0.30.0 or later with its
+`mlkem_tdf_enabled` preview setting on.
 
 ```rust,no_run
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {

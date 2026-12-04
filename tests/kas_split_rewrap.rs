@@ -101,7 +101,7 @@ async fn fake_kas(
                     "results": [{
                         "keyAccessObjectId": wrapper["keyAccessObjectId"],
                         "status": "permit",
-                        "entityWrappedKey": BASE64.encode(
+                        "kasWrappedKey": BASE64.encode(
                             mlkem_rewrap_for_client(&share, client_pem).expect("rewrap")
                         )
                     }]

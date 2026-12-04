@@ -15,7 +15,7 @@
 //!
 //! For the rewrap response, [`mlkem_rewrap_for_client`] wraps the DEK to an
 //! ML-KEM `clientPublicKey` as another `mlkem-wrapped` envelope, which the
-//! KAS returns as `entityWrappedKey` with an empty `sessionPublicKey`
+//! KAS returns as `kasWrappedKey` with an empty `sessionPublicKey`
 //! (TDF-JSON draft-01 §3.4).
 
 use crate::error::KasServerError;
@@ -162,7 +162,7 @@ where
 /// the rewrap response.
 ///
 /// Returns the DER `MLKEMWrappedKey` envelope; base64-encode it as
-/// `entityWrappedKey` and leave `sessionPublicKey` empty. Accepts ML-KEM-1024
+/// `kasWrappedKey` and leave `sessionPublicKey` empty. Accepts ML-KEM-1024
 /// and ML-KEM-768 client keys, as the OpenTDF platform KAS does; a KAS
 /// enforcing CNSA 2.0 should check [`client_public_key_level`] first.
 pub fn mlkem_rewrap_for_client(
