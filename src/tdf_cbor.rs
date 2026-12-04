@@ -1475,19 +1475,17 @@ impl TdfCbor {
         // Extract IV from encryption method
         let iv_bytes = BASE64.decode(&self.manifest.encryption_information.method.iv)?;
 
-        // `method.iv` defaults to empty on read (Java omits it), so a short IV
-        // must be rejected here: `Nonce::from_slice` asserts the length and
-        // would abort the process.
-        if iv_bytes.len() < GCM_NONCE_LENGTH {
+        // `method.iv` defaults to empty on read (Java omits it), and
+        // `Nonce::from_slice` aborts the process on a wrong length.
+        if iv_bytes.len() != GCM_NONCE_LENGTH {
             return Err(EncryptionError::InvalidIvLength(iv_bytes.len()));
         }
-        let payload_iv = &iv_bytes[0..GCM_NONCE_LENGTH];
 
         let cipher = Aes256Gcm::new_from_slice(payload_key)
             .map_err(|_| EncryptionError::InvalidKeyLength)?;
 
         #[allow(deprecated)]
-        let nonce = Nonce::from_slice(payload_iv);
+        let nonce = Nonce::from_slice(&iv_bytes);
 
         let plaintext = cipher
             .decrypt(nonce, ciphertext.as_ref())
@@ -2024,40 +2022,13 @@ mod tests {
         let reread = TdfCbor::from_bytes(&container.to_bytes().unwrap()).unwrap();
         assert_eq!(iv_len(&reread), 12);
         assert_eq!(reread.decrypt_with_key(&dek).unwrap(), b"twelve byte iv");
-    }
 
-    /// Files written before the fix carry `payload_iv || key_iv` (24 bytes) in
-    /// `method.iv`. They must still open.
-    #[cfg(feature = "kas-client")]
-    #[test]
-    fn tdf_cbor_opens_legacy_24_byte_method_iv() {
-        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
-        let (private_pem, public_pem) = generate_test_ec_key_pair();
-
-        let mut container = TdfCbor::encrypt(b"legacy iv")
-            .kas_url(&test_kas_url())
-            .kas_public_key(&public_pem)
-            .policy(policy)
-            .build()
-            .unwrap();
-
-        // What the old writer produced: the payload IV, then the key IV.
-        let method = &mut container.manifest.encryption_information.method;
-        let mut legacy = BASE64.decode(&method.iv).unwrap()[..12].to_vec();
-        legacy.extend_from_slice(&[0xA5; 12]);
-        method.iv = BASE64.encode(&legacy);
-
-        let reread = TdfCbor::from_bytes(&container.to_bytes().unwrap()).unwrap();
-        let info = &reread.manifest.encryption_information;
-        assert_eq!(BASE64.decode(&info.method.iv).unwrap().len(), 24);
-
-        let kao = &info.key_access[0];
-        let dek = opentdf_crypto::unwrap_key_with_ec(
-            &private_pem,
-            &kao.wrapped_key,
-            kao.ephemeral_public_key.as_deref().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(reread.decrypt_with_key(&dek).unwrap(), b"legacy iv");
+        // Any other length is refused.
+        let mut long = reread;
+        long.manifest.encryption_information.method.iv = BASE64.encode([0u8; 24]);
+        assert!(matches!(
+            long.decrypt_with_key(&dek),
+            Err(EncryptionError::InvalidIvLength(24))
+        ));
     }
 }

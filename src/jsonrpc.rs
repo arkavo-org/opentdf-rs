@@ -314,20 +314,17 @@ impl TdfJson {
         // Extract IV from encryption method
         let iv_bytes = BASE64.decode(&self.manifest.encryption_information.method.iv)?;
 
-        // Extract just the payload IV (first 12 bytes)
-        // `method.iv` defaults to empty on read (Java omits it), so a short IV
-        // must be rejected here: `Nonce::from_slice` asserts the length and
-        // would abort the process.
-        if iv_bytes.len() < GCM_NONCE_LENGTH {
+        // `method.iv` defaults to empty on read (Java omits it), and
+        // `Nonce::from_slice` aborts the process on a wrong length.
+        if iv_bytes.len() != GCM_NONCE_LENGTH {
             return Err(EncryptionError::InvalidIvLength(iv_bytes.len()));
         }
-        let payload_iv = &iv_bytes[0..GCM_NONCE_LENGTH];
 
         // Create cipher with payload key
         let cipher = Aes256Gcm::new_from_slice(payload_key)
             .map_err(|_| EncryptionError::InvalidKeyLength)?;
 
-        let nonce = Nonce::from_slice(payload_iv);
+        let nonce = Nonce::from_slice(&iv_bytes);
 
         // Decrypt the data
         let plaintext = cipher
@@ -660,23 +657,19 @@ impl TdfJsonRpc {
         let ciphertext = BASE64.decode(&self.manifest.payload.value)?;
 
         // Extract IV from encryption method
-        // Written as the 12-byte payload IV; older files carry payload IV || key IV (24 bytes)
         let iv_bytes = BASE64.decode(&self.manifest.encryption_information.method.iv)?;
 
-        // Extract just the payload IV (first 12 bytes)
-        // `method.iv` defaults to empty on read (Java omits it), so a short IV
-        // must be rejected here: `Nonce::from_slice` asserts the length and
-        // would abort the process.
-        if iv_bytes.len() < GCM_NONCE_LENGTH {
+        // `method.iv` defaults to empty on read (Java omits it), and
+        // `Nonce::from_slice` aborts the process on a wrong length.
+        if iv_bytes.len() != GCM_NONCE_LENGTH {
             return Err(EncryptionError::InvalidIvLength(iv_bytes.len()));
         }
-        let payload_iv = &iv_bytes[0..GCM_NONCE_LENGTH];
 
         // Create cipher with payload key
         let cipher = Aes256Gcm::new_from_slice(payload_key)
             .map_err(|_| EncryptionError::InvalidKeyLength)?;
 
-        let nonce = Nonce::from_slice(payload_iv);
+        let nonce = Nonce::from_slice(&iv_bytes);
 
         // Decrypt the data
         let plaintext = cipher
@@ -1130,7 +1123,7 @@ mod tests {
             method: EncryptionMethod {
                 algorithm: "AES-256-GCM".to_string(),
                 is_streamable: true,
-                iv: encrypted_payload.iv.clone(),
+                iv: inline_method_iv(&encrypted_payload).unwrap(),
             },
             integrity_information: integrity_info,
             policy: policy_b64,
@@ -1507,7 +1500,7 @@ mod tests {
             method: EncryptionMethod {
                 algorithm: "AES-256-GCM".to_string(),
                 is_streamable: true,
-                iv: encrypted_payload.iv.clone(),
+                iv: inline_method_iv(&encrypted_payload).unwrap(),
             },
             integrity_information: integrity_info,
             policy: policy_b64,
@@ -1813,43 +1806,18 @@ mod tests {
         let reread: TdfJson = serde_json::from_slice(&envelope.to_bytes().unwrap()).unwrap();
         assert_eq!(method_iv_len(&reread.manifest.encryption_information), 12);
         assert_eq!(reread.decrypt_with_key(&dek).unwrap(), b"twelve byte iv");
-    }
 
-    /// Files written before the fix carry `payload_iv || key_iv` (24 bytes) in
-    /// `method.iv`. They must still open.
-    #[cfg(feature = "kas-client")]
-    #[test]
-    fn tdf_json_opens_legacy_24_byte_method_iv() {
-        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
-        let (private_pem, public_pem) = generate_test_ec_key_pair();
-
-        let mut envelope = TdfJson::encrypt(b"legacy iv")
-            .kas_url(&test_kas_url())
-            .kas_public_key(&public_pem)
-            .policy(policy)
-            .build()
-            .unwrap();
-
-        // What the old writer produced: the payload IV, then the key IV.
-        let method = &mut envelope.manifest.encryption_information.method;
-        let mut legacy = BASE64.decode(&method.iv).unwrap()[..12].to_vec();
-        legacy.extend_from_slice(&[0xA5; 12]);
-        method.iv = BASE64.encode(&legacy);
-        assert_eq!(method_iv_len(&envelope.manifest.encryption_information), 24);
-
-        let info = &envelope.manifest.encryption_information;
-        let kao = &info.key_access[0];
-        let dek = opentdf_crypto::unwrap_key_with_ec(
-            &private_pem,
-            &kao.wrapped_key,
-            kao.ephemeral_public_key.as_deref().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(envelope.decrypt_with_key(&dek).unwrap(), b"legacy iv");
+        // Any other length is refused.
+        let mut long = reread;
+        long.manifest.encryption_information.method.iv = BASE64.encode([0u8; 24]);
+        assert!(matches!(
+            long.decrypt_with_key(&dek),
+            Err(EncryptionError::InvalidIvLength(24))
+        ));
     }
 
     /// The JSON-RPC writer gives 12 bytes too, and the container opens with the
-    /// payload key, with a 12-byte value and with a 24-byte legacy one.
+    /// payload key. Any other length is refused.
     #[test]
     fn tdf_json_rpc_writes_12_byte_method_iv_and_decrypts() {
         let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
@@ -1864,11 +1832,10 @@ mod tests {
         assert_eq!(method_iv_len(&envelope.manifest.encryption_information), 12);
         assert_eq!(envelope.decrypt_with_key(&payload_key).unwrap(), b"rpc iv");
 
-        // What the old writer produced: the payload IV, then the key IV.
-        let method = &mut envelope.manifest.encryption_information.method;
-        let mut legacy = BASE64.decode(&method.iv).unwrap();
-        legacy.extend_from_slice(&[0xA5; 12]);
-        method.iv = BASE64.encode(&legacy);
-        assert_eq!(envelope.decrypt_with_key(&payload_key).unwrap(), b"rpc iv");
+        envelope.manifest.encryption_information.method.iv = BASE64.encode([0u8; 24]);
+        assert!(matches!(
+            envelope.decrypt_with_key(&payload_key),
+            Err(EncryptionError::InvalidIvLength(24))
+        ));
     }
 }
