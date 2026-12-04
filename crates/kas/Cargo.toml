@@ -59,7 +59,7 @@ default = ["ec"]
 ec = []
 rsa = ["dep:rsa", "dep:sha1", "dep:getrandom"]
 # ML-KEM-768/1024 unwrap and rewrap for Standard TDF (`mlkem-wrapped`, CNSA 2.0 at 1024)
-mlkem = ["dep:opentdf-crypto", "opentdf-crypto/aws-lc-provider"]
+mlkem = ["dep:opentdf-crypto", "opentdf-crypto/mlkem"]
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -271,7 +271,7 @@ impl TdfEncryptBuilder {
         #[cfg(feature = "kas-client")]
         if let Some(ref kas_pem) = self.kas_public_key_pem {
             let key_access = &mut manifest.encryption_information.key_access[0];
-            if opentdf_crypto::is_mlkem_public_key_pem(kas_pem) {
+            if opentdf_crypto::names_mlkem_algorithm_pem(kas_pem) {
                 key_access.wrapped_key =
                     opentdf_crypto::wrap_key_with_mlkem(kas_pem, tdf_encryption.payload_key())
                         .map_err(|e| TdfError::CryptoError {

@@ -586,22 +586,31 @@ impl KasClient {
         self.extract_nanotdf_key(&rewrap_response)
     }
 
-    /// Returns the unwrapped payload key ready for TDF decryption
+    /// The session key [`KasClient::rewrap_standard_tdf`] uses for `manifest`.
     ///
-    /// The session key follows the key access objects: an `mlkem-wrapped`
-    /// object gets an ML-KEM-1024 session key, so the KAS returns the DEK
-    /// under ML-KEM too; anything else keeps the RSA-2048 session key.
-    pub async fn rewrap_standard_tdf(&self, manifest: &TdfManifest) -> Result<Vec<u8>, KasError> {
-        let session_key_type = if manifest
+    /// It follows the first key access object, whose result is the one used:
+    /// an `mlkem-wrapped` object gets an ML-KEM-1024 session key, so the KAS
+    /// returns the DEK under ML-KEM too; anything else keeps the RSA-2048
+    /// session key. Deciding on any object instead would send an ML-KEM
+    /// session key to an RSA-only KAS when a later object is `mlkem-wrapped`.
+    pub fn session_key_type_for(manifest: &TdfManifest) -> KeyType {
+        if manifest
             .encryption_information
             .key_access
-            .iter()
-            .any(|kao| kao.is_mlkem_wrapped())
+            .first()
+            .is_some_and(|kao| kao.is_mlkem_wrapped())
         {
             KeyType::MlKem1024
         } else {
             KeyType::RSA
-        };
+        }
+    }
+
+    /// Returns the unwrapped payload key ready for TDF decryption
+    ///
+    /// The session key is the one [`KasClient::session_key_type_for`] picks.
+    pub async fn rewrap_standard_tdf(&self, manifest: &TdfManifest) -> Result<Vec<u8>, KasError> {
+        let session_key_type = Self::session_key_type_for(manifest);
         let ephemeral_key_pair = EphemeralKeyPair::new(session_key_type)?;
 
         // Build the unsigned rewrap request
@@ -1114,6 +1123,40 @@ impl KasClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_key_follows_the_first_key_access_object() {
+        use crate::manifest::KeyAccess;
+        let mut rsa_first =
+            TdfManifest::new("0.payload".to_string(), "https://rsa.kas".to_string());
+        rsa_first
+            .encryption_information
+            .key_access
+            .push(KeyAccess::new_mlkem_wrapped(
+                "https://mlkem.kas".to_string(),
+            ));
+        assert!(matches!(
+            KasClient::session_key_type_for(&rsa_first),
+            KeyType::RSA
+        ));
+
+        let mut mlkem_first =
+            TdfManifest::new("0.payload".to_string(), "https://rsa.kas".to_string());
+        mlkem_first.encryption_information.key_access.insert(
+            0,
+            KeyAccess::new_mlkem_wrapped("https://mlkem.kas".to_string()),
+        );
+        assert!(matches!(
+            KasClient::session_key_type_for(&mlkem_first),
+            KeyType::MlKem1024
+        ));
+
+        let rsa_only = TdfManifest::new("0.payload".to_string(), "https://rsa.kas".to_string());
+        assert!(matches!(
+            KasClient::session_key_type_for(&rsa_only),
+            KeyType::RSA
+        ));
+    }
 
     #[test]
     fn test_ephemeral_key_pair_generation() {

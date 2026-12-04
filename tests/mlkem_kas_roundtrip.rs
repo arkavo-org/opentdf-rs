@@ -178,6 +178,46 @@ fn tdf_json_wraps_to_an_mlkem_kas_key() {
     assert_eq!(tdf.decrypt_with_key(&dek).unwrap(), PLAINTEXT);
 }
 
+#[test]
+fn tdf_json_says_why_an_mlkem_768_kas_key_is_refused() {
+    let kas = KasMlKemKeypair::generate(MlKemLevel::Kem768).unwrap();
+    let err = opentdf::jsonrpc::TdfJson::encrypt(PLAINTEXT)
+        .kas_url("https://kas.example.com")
+        .kas_public_key(kas.public_key_pem())
+        .policy(policy())
+        .build()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ML-KEM"), "{err}");
+    assert!(err.contains("Kem768"), "{err}");
+}
+
+#[test]
+fn zip_encrypt_reports_a_malformed_mlkem_key_as_mlkem() {
+    // An ML-KEM-768 key relabelled ML-KEM-1024: the right OID, the wrong length.
+    let kas = KasMlKemKeypair::generate(MlKemLevel::Kem768).unwrap();
+    let body: String = kas
+        .public_key_pem()
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let mut der = BASE64.decode(body).unwrap();
+    assert_eq!(der[16], 0x02, "ML-KEM-768 OID");
+    der[16] = 0x03;
+    let pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        BASE64.encode(der)
+    );
+    let err = Tdf::encrypt(PLAINTEXT.to_vec())
+        .kas_url("https://kas.example.com")
+        .kas_public_key(pem)
+        .policy(policy())
+        .to_bytes()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ML-KEM"), "{err}");
+}
+
 #[cfg(feature = "cbor")]
 #[test]
 fn tdf_cbor_wraps_to_an_mlkem_kas_key_and_keeps_the_type() {

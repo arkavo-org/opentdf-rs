@@ -1600,7 +1600,7 @@ impl TdfCborBuilder {
             .kas_public_key_pem
             .ok_or_else(|| TdfCborError::MissingField("kas_public_key".to_string()))?;
         let (access_type, wrapped_key, ephemeral_public_key) =
-            if opentdf_crypto::is_mlkem_public_key_pem(&kas_pem) {
+            if opentdf_crypto::names_mlkem_algorithm_pem(&kas_pem) {
                 let wrapped = opentdf_crypto::wrap_key_with_mlkem(&kas_pem, payload_key)
                     .map_err(|e| TdfCborError::EncodingError(format!("ML-KEM wrap failed: {e}")))?;
                 ("mlkem-wrapped", wrapped, None)
