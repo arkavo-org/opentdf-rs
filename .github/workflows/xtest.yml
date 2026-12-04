@@ -414,6 +414,41 @@ jobs:
             test_pqc.py \
             | tee test-results/opentdf-rs-pqc.log
 
+      # pytest exits 0 when every case skips (for example if the platform drops
+      # key management or the KAS keys can't be created), so check that the
+      # ML-KEM-1024 cases passed. Manual runs may pick an older platform or
+      # peer without ML-KEM.
+      - name: Require the ML-KEM-1024 cases to have passed
+        if: github.event_name != 'workflow_dispatch'
+        working-directory: otdftests/xtest
+        run: |-
+          python3 - <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          required = {
+              "rust encrypts, go decrypts": r"test_mlkem_1024_roundtrip\[.*-rust@main-go@",
+              "go encrypts, rust decrypts": r"test_mlkem_1024_roundtrip\[.*-go@.*-rust@main-",
+              "rust uses an ML-KEM-1024 session key": r"test_session_key_roundtrip\[.*-rust@main-in_focus\d*-mlkem:1024\]",
+          }
+          report = ET.parse("test-results/opentdf-rs-pqc.junit.xml")
+          passed = [
+              case.get("name", "")
+              for case in report.iter("testcase")
+              if not any(case.find(t) is not None for t in ("skipped", "failure", "error"))
+          ]
+          missing = [
+              what
+              for what, pattern in required.items()
+              if not any(re.match(pattern, name) for name in passed)
+          ]
+          for what in missing:
+              print(f"::error::ML-KEM-1024 case did not pass: {what}")
+          print(f"{len(passed)} post-quantum cases passed")
+          sys.exit(1 if missing else 0)
+          PY
+
       - name: Upload results
         if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
