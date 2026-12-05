@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.26.0] — 2026-12-05
+
+### Added
+
+- **`opentdf-protocol` `cbor` feature (`opentdf_protocol::tdf_cbor`)**: Pure-protocol TDF-CBOR types (`TdfCbor`, `TdfCborManifest`, `CborPayload`, `StrictTdfCbor`, `TdfCborError`), key/enum tables, serialization (`encode_tdf_cbor` / `TdfCbor::to_bytes`), and parsing with no crypto, `zip`, TLS, or I/O dependencies.
+- **Strict TDF-CBOR parser (`StrictTdfCbor::from_bytes` / `TdfCbor::from_bytes_strict`)**: Accepts an optional single CBOR self-describe tag (`55799`) or a bare map; rejects trailing bytes (`TrailingBytes`), duplicate integer map keys (`DuplicateKey`), non-integer keys and legacy JSON-string manifests, unknown enum integers (`UnknownEnum`), missing required fields (`MissingField`), empty `keyAccess`, mismatched CBOR value types, and mismatched `payload.length`; exposes exact wire policy bytes via `StrictTdfCbor::raw_policy` without a base64 round-trip.
+
+### Changed
+
+- `opentdf`'s `cbor` feature now delegates CBOR parsing and serialization to `opentdf-protocol/cbor`. `opentdf::tdf_cbor::TdfCborError` gains `DuplicateKey`, `TrailingBytes`, and `UnknownEnum` variants.
+
 ## [0.25.0] — 2026-12-04
 
 ### Fixed
