@@ -14,6 +14,8 @@ pub mod gguf;
 pub mod kas;
 pub mod manifest;
 pub mod nanotdf;
+#[cfg(feature = "cbor")]
+pub mod tdf_cbor;
 
 // Re-export commonly used types
 pub use gguf::{GGUF_TDF_PROFILE_V1, GgufIndex, GgufSegment, GgufSegmentKind, GgufTensor};
@@ -28,3 +30,6 @@ pub use manifest::{
     IntegrityInformation, KeyAccess, Payload, PolicyBinding, PolicyBindingError, RootSignature,
     Segment, TDF_SPEC_VERSION, TdfManifest, key_access_type,
 };
+
+#[cfg(feature = "cbor")]
+pub use tdf_cbor::{CborPayload, StrictTdfCbor, TdfCbor, TdfCborError, TdfCborManifest};

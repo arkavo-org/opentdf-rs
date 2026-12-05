@@ -18,6 +18,8 @@ serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
 thiserror.workspace = true
+# CBOR encoding/decoding for TDF-CBOR format (optional, pure Rust, no crypto/I/O)
+ciborium = { workspace = true, optional = true }
 
 # UUID with conditional features for WASM support
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -25,3 +27,7 @@ uuid = { version = "1.11", features = ["v4", "serde", "js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 uuid = { version = "1.11", features = ["v4", "serde"] }
+
+[features]
+# TDF-CBOR container parsing and serialization (no crypto, no zip, no I/O)
+cbor = ["dep:ciborium"]
