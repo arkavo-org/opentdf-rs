@@ -19,4 +19,35 @@ def asciiLowerChar (c : Char) : Char :=
 def asciiLower (s : String) : String :=
   String.ofList (s.toList.map asciiLowerChar)
 
+/-! ## Lemmas -/
+
+theorem toNat_ofNat_of_lt {n : Nat} (h : n < 0xd800) : (Char.ofNat n).toNat = n := by
+  have hv : n.isValidChar := Or.inl h
+  simp only [Char.ofNat, hv, dite_true, Char.ofNatAux, Char.toNat]
+  simp
+
+theorem asciiLowerChar_idem (c : Char) : asciiLowerChar (asciiLowerChar c) = asciiLowerChar c := by
+  unfold asciiLowerChar
+  by_cases h : 65 ≤ c.toNat ∧ c.toNat ≤ 90
+  · have h' : (Char.ofNat (c.toNat + 32)).toNat = c.toNat + 32 := toNat_ofNat_of_lt (by omega)
+    have hn : ¬ (65 ≤ c.toNat + 32 ∧ c.toNat + 32 ≤ 90) := by omega
+    rw [ite_eq_left h, h', ite_eq_right_of_eq_false _ _ (eq_false hn)]
+  · simp [h]
+
+@[simp] theorem toList_asciiLower (s : String) :
+    (asciiLower s).toList = s.toList.map asciiLowerChar := by
+  simp [asciiLower]
+
+theorem asciiLower_idem (s : String) : asciiLower (asciiLower s) = asciiLower s := by
+  apply String.ext
+  simp [List.map_map, Function.comp_def, asciiLowerChar_idem]
+
+theorem asciiLower_eq_empty_iff {s : String} : asciiLower s = "" ↔ s = "" := by
+  constructor
+  · intro h
+    have := congrArg String.toList h
+    simp at this
+    exact String.ext (by simpa using this)
+  · rintro rfl; rfl
+
 end Pdp
