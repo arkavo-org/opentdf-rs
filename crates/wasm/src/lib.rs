@@ -113,11 +113,15 @@ async fn _tdf_create_impl(
         .decode(data)
         .map_err(|e| format!("Failed to decode data: {}", e))?;
 
-    // Step 3: Parse the policy (checked against the standard in step 9).
-    // Policy::validate is not used: it requires a dissem list whenever there
-    // are attributes, which the OpenTDF specification does not.
+    // Step 3: Parse and validate the policy: UUID, time window, conditions
+    // and dissem entries. validate_structure, not validate, because a
+    // standard policy may have attributes and no dissem list. Its wire
+    // format is checked in step 9.
     let policy: Policy =
         serde_json::from_str(policy_json).map_err(|e| format!("Failed to parse policy: {}", e))?;
+    policy
+        .validate_structure()
+        .map_err(|e| format!("Invalid policy: {}", e))?;
 
     // Step 4: Create TDF encryption instance with generated keys
     let tdf_encryption =
@@ -638,6 +642,26 @@ mod tests {
         assert_eq!(seen("contentType").as_deref(), Some("application/json"));
         assert_eq!(seen("body").as_deref(), Some(r#"{"algorithm":"rsa:2048"}"#));
         assert_eq!(seen("authorization"), None);
+    }
+
+    #[wasm_bindgen_test]
+    async fn tdf_create_still_validates_the_policy_structure() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        stub_fetch(
+            200,
+            r#"{"publicKey":"-----BEGIN PUBLIC KEY-----","kid":"r1"}"#,
+        );
+        let inverted = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","valid_from":"2030-01-01T00:00:00Z","valid_to":"2020-01-01T00:00:00Z","body":{"dataAttributes":[{"attribute":{"namespace":"a","name":"b"},"operator":"equals"}]}}"#;
+        let result = tdf_create(
+            BASE64.encode(b"x"),
+            "https://kas.example.com".to_string(),
+            inverted.to_string(),
+            Some("permissive".to_string()),
+        )
+        .await;
+        let error = result.error().unwrap_or_default();
+        assert!(error.starts_with("Invalid policy"), "{error}");
     }
 
     #[wasm_bindgen_test]

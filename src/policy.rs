@@ -866,7 +866,25 @@ impl Policy {
     /// policy.validate()?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    ///
+    /// This also requires a dissemination list whenever attributes are
+    /// present, which the OpenTDF specification does not; use
+    /// [`Policy::validate_structure`] to check a standard policy.
     pub fn validate(&self) -> Result<(), PolicyError> {
+        self.check(true)
+    }
+
+    /// Validate the policy structure, as [`Policy::validate`] does, without
+    /// requiring a dissemination list when attributes are present
+    ///
+    /// Checks the UUID, the time window, each attribute policy, and that
+    /// dissemination entries are non-empty and distinct. A standard OpenTDF
+    /// policy may have data attributes and an empty `dissem`.
+    pub fn validate_structure(&self) -> Result<(), PolicyError> {
+        self.check(false)
+    }
+
+    fn check(&self, require_dissem: bool) -> Result<(), PolicyError> {
         let mut errors = Vec::new();
 
         // Validate UUID format
@@ -906,7 +924,7 @@ impl Policy {
         }
 
         // Validate dissemination list
-        if self.body.dissem.is_empty() && !self.body.attributes.is_empty() {
+        if require_dissem && self.body.dissem.is_empty() && !self.body.attributes.is_empty() {
             errors.push(ValidationError {
                 field: "dissem".to_string(),
                 error_type: ValidationErrorType::EmptyList,
@@ -2822,6 +2840,42 @@ mod standard_policy_tests {
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn validate_structure_checks_all_but_the_dissem_requirement() {
+        let standard = PolicyBuilder::new()
+            .id_auto()
+            .attribute_fqn("https://example.com/attr/level/value/secret")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(standard.validate().is_err(), "validate requires dissem");
+        standard.validate_structure().unwrap();
+
+        let inverted = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","valid_from":"2030-01-01T00:00:00Z","valid_to":"2020-01-01T00:00:00Z","body":{"dataAttributes":null,"dissem":null}}"#;
+        assert!(
+            Policy::from_json(inverted)
+                .unwrap()
+                .validate_structure()
+                .is_err()
+        );
+
+        let valueless = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{"dataAttributes":[{"attribute":{"namespace":"a","name":"b"},"operator":"equals"}],"dissem":null}}"#;
+        assert!(
+            Policy::from_json(valueless)
+                .unwrap()
+                .validate_structure()
+                .is_err()
+        );
+
+        let duplicate = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{"dataAttributes":null,"dissem":["a@e.com","a@e.com"]}}"#;
+        assert!(
+            Policy::from_json(duplicate)
+                .unwrap()
+                .validate_structure()
+                .is_err()
+        );
     }
 
     #[test]
