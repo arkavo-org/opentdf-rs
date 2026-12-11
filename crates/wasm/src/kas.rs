@@ -449,15 +449,23 @@ pub async fn post_rewrap_request(
 
 /// The wrapped key the KAS returned for `key_access_object_id`, or the
 /// KAS's reason for refusing it
+///
+/// Each request carries one key access object, so when no result carries
+/// its id (a KAS that omits the id, which protojson does when it is empty,
+/// or names the field differently) a response with exactly one result is
+/// that object's result, as the native client reads it.
 pub(crate) fn wrapped_key_for(
     rewrap_resp: &RewrapResponse,
     key_access_object_id: &str,
 ) -> Result<Vec<u8>, String> {
-    let key_result = rewrap_resp
-        .responses
-        .iter()
-        .flat_map(|r| r.results.iter())
+    let mut results = rewrap_resp.responses.iter().flat_map(|r| r.results.iter());
+    let key_result = results
+        .clone()
         .find(|r| r.key_access_object_id == key_access_object_id)
+        .or_else(|| match (results.next(), results.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        })
         .ok_or_else(|| format!("KAS returned no result for {key_access_object_id}"))?;
 
     // Check access status
@@ -618,7 +626,31 @@ mod tests {
             wrapped_key_for(&resp, "kao-0").unwrap_err(),
             "KAS denied access: nope"
         );
+        // Two results, neither for kao-1: no guessing
         assert!(wrapped_key_for(&resp, "kao-1").is_err());
+    }
+
+    #[test]
+    fn a_single_result_without_the_id_is_the_requested_objects() {
+        // protojson omits an empty id; examples/mock_kas_server.rs names it "id"
+        for result in [
+            serde_json::json!({"status": "permit", "kasWrappedKey": "AQID"}),
+            serde_json::json!({"id": "kao-0", "status": "permit", "kasWrappedKey": "AQID"}),
+        ] {
+            let resp = rewrap_response(serde_json::json!({
+                "responses": [{"policyId": "p", "results": [result]}]
+            }));
+            assert_eq!(wrapped_key_for(&resp, "kao-0").unwrap(), vec![1, 2, 3]);
+        }
+        let denied = rewrap_response(serde_json::json!({
+            "responses": [{"results": [{"status": "fail", "error": "no"}]}]
+        }));
+        assert_eq!(
+            wrapped_key_for(&denied, "kao-0").unwrap_err(),
+            "KAS denied access: no"
+        );
+        let empty = rewrap_response(serde_json::json!({"responses": []}));
+        assert!(wrapped_key_for(&empty, "kao-0").is_err());
     }
 
     #[test]
