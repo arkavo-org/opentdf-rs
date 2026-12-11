@@ -6,6 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 When starting a new conversation or initializing, please read these files:
 - `README.md` - Project overview and basic usage
 - `CLAUDE.md` - Coding guidelines (this file)
+- `docs/REQUIREMENTS.md` - Technical and functional requirements
 
 ## Build/Test Commands
 
