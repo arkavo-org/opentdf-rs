@@ -12,6 +12,8 @@ homepage = "https://github.com/arkavo-org/opentdf-rs"
 keywords = ["opentdf", "tdf", "encryption", "data-protection", "zero-trust"]
 categories = ["cryptography", "encoding", "parser-implementations"]
 readme = "README.md"
+# The Lean model of the Access PDP is developed here, not shipped in the crate.
+exclude = ["proofs/"]
 
 [dependencies]
 # New modular crates

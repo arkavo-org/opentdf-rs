@@ -6,7 +6,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 When starting a new conversation or initializing, please read these files:
 - `README.md` - Project overview and basic usage
 - `CLAUDE.md` - Coding guidelines (this file)
-- `REQUIREMENTS.md` - Technical and functional requirements
 
 ## Build/Test Commands
 
@@ -38,7 +37,10 @@ This is a Cargo workspace with the following crates:
 - **`opentdf`**: Main library (root crate)
 - **`opentdf-protocol`**: Protocol types and structures (no I/O, pure data)
 - **`opentdf-crypto`**: Cryptographic operations (KEM, encryption, hashing)
+- **`opentdf-kas`**: Server-side KAS crypto operations (key management, unwrap and rewrap)
 - **`opentdf-wasm`**: WebAssembly bindings for browser use
+
+`proofs/pdp/` is a Lean 4 project, not a crate (see "Access PDP verification" below).
 
 ### Core Modules
 - **`src/lib.rs`**: Main library entry point, exports public API
@@ -54,6 +56,9 @@ This is a Cargo workspace with the following crates:
 - **`src/key_split.rs`**: Splits the payload key into XOR shares across key access objects and recovers it
 - **`src/manifest.rs`**: TDF manifest structure and serialization
   - `TdfManifest`: JSON manifest containing encryption metadata and policy
+- **`src/pdp/`**: Local Access PDP: evaluates ALL_OF / ANY_OF / HIERARCHY attribute rules against entitlements from the access token
+  - `AccessPdp::new` validates and indexes attribute definitions; `AccessPdp::check` returns `Allow` or `Deny` with failures
+  - Specified and proved in Lean (`proofs/pdp/`); see "Access PDP verification"
 - **`src/policy.rs`**: Attribute-Based Access Control (ABAC) policy system
   - `AttributeIdentifier`: Namespace-qualified attribute names
   - `AttributeValue`: Type-safe attribute values (string, number, boolean, datetime, arrays)
@@ -84,6 +89,13 @@ This is a Cargo workspace with the following crates:
 - **Encryption Flow**: Data → AES-256-GCM encryption → Policy binding via HMAC-SHA256 → ZIP archive
 - **Policy Evaluation**: User attributes → Policy tree evaluation → Access decision with audit trail
 - **Type Safety**: Strong typing with `thiserror` for error handling, `serde` for serialization
+
+### Access PDP verification
+`proofs/pdp/` holds a Lean 4 model of `src/pdp/` with proved security theorems (fail closed, rule semantics, hierarchy dominance, monotonicity, case insensitivity, failure soundness), and a `pdp-oracle` executable built from the same model. `tests/pdp_lean_oracle.rs` differentially tests the Rust PDP against that oracle; the `lean` workflow runs it on PRs that touch `proofs/`, `src/pdp/` or the test.
+- Install Lean once: `brew install elan-init` (`proofs/pdp/lean-toolchain` pins the release)
+- Build and check proofs: `cd proofs/pdp && lake build --wfail && ./scripts/check-axioms.sh`
+- Differential test: `PDP_LEAN_ORACLE=$PWD/proofs/pdp/.lake/build/bin/pdp-oracle cargo test --test pdp_lean_oracle -- --ignored`
+- When changing PDP behaviour, change the model (`proofs/pdp/Pdp/Model.lean`) and the theorems that state it in the same PR; the differential test fails otherwise. See `proofs/pdp/README.md`.
 
 ## Code Style Guidelines
 
