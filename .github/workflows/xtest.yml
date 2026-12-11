@@ -1,8 +1,11 @@
 # Community cross-test: opentdf-rs (this repo) ↔ go peer via opentdf-tests.
 #
 # Pulls arkavo-org/opentdf-tests (default: main tip). Runs platform containers
-# and pytest for rust × go: Base TDF Stage-1, then the PQ/T KEM cases in
-# test_pqc.py against two key-management KAS instances (km1, km2).
+# and pytest for rust × go: Base TDF Stage-1, the PQ/T KEM cases in
+# test_pqc.py against two key-management KAS instances (km1, km2), then the
+# attribute policy cases in test_abac.py and test_policytypes.py, which also
+# use four more KAS instances (alpha, beta, gamma, delta) for attribute,
+# value and namespace key grants.
 #
 # Cross-repo: opentdf-tests community-xtest.yml exercises opentdf-rs the other
 # direction (floating release pin). This workflow wires the PR/commit under test.
@@ -358,6 +361,52 @@ jobs:
           pqc-enabled: true
           root-key: ${{ steps.km-check.outputs.root_key }}
 
+      # alpha..delta hold the KAS key grants test_abac.py maps attribute
+      # values, definitions and namespaces to (fixtures/kas.py).
+      - name: Start additional KAS (alpha)
+        id: kas-alpha
+        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        with:
+          ec-tdf-enabled: true
+          kas-name: alpha
+          kas-port: 8181
+          log-type: json
+          pqc-enabled: true
+          root-key: ${{ steps.km-check.outputs.root_key }}
+
+      - name: Start additional KAS (beta)
+        id: kas-beta
+        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        with:
+          ec-tdf-enabled: true
+          kas-name: beta
+          kas-port: 8282
+          log-type: json
+          pqc-enabled: true
+          root-key: ${{ steps.km-check.outputs.root_key }}
+
+      - name: Start additional KAS (gamma)
+        id: kas-gamma
+        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        with:
+          ec-tdf-enabled: true
+          kas-name: gamma
+          kas-port: 8383
+          log-type: json
+          pqc-enabled: true
+          root-key: ${{ steps.km-check.outputs.root_key }}
+
+      - name: Start additional KAS (delta)
+        id: kas-delta
+        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        with:
+          ec-tdf-enabled: true
+          kas-name: delta
+          kas-port: 8484
+          log-type: json
+          pqc-enabled: true
+          root-key: ${{ steps.km-check.outputs.root_key }}
+
       - name: Select go channel
         working-directory: otdftests/xtest
         run: |-
@@ -474,6 +523,80 @@ jobs:
           sys.exit(1 if missing else 0)
           PY
 
+      # Data attributes in the policy, in both directions (#118, #143). The
+      # audit fixture reads every KAS log, and fails when it can't.
+      - name: Run attribute policy xtest (rust × go, test_abac.py, test_policytypes.py)
+        working-directory: otdftests/xtest
+        env:
+          PLATFORM_DIR: "../../${{ steps.run-platform.outputs.platform-working-dir }}"
+          PLATFORM_LOG_FILE: "../../${{ steps.run-platform.outputs.platform-log-file }}"
+          PLATFORM_TAG: ${{ env.PLATFORM_TAG }}
+          SCHEMA_FILE: "manifest.schema.json"
+          OT_ROOT_KEY: ${{ steps.km-check.outputs.root_key }}
+          KAS_ALPHA_LOG_FILE: "../../${{ steps.kas-alpha.outputs.log-file }}"
+          KAS_BETA_LOG_FILE: "../../${{ steps.kas-beta.outputs.log-file }}"
+          KAS_GAMMA_LOG_FILE: "../../${{ steps.kas-gamma.outputs.log-file }}"
+          KAS_DELTA_LOG_FILE: "../../${{ steps.kas-delta.outputs.log-file }}"
+          KAS_KM1_LOG_FILE: "../../${{ steps.kas-km1.outputs.log-file }}"
+          KAS_KM2_LOG_FILE: "../../${{ steps.kas-km2.outputs.log-file }}"
+        run: |-
+          set -euo pipefail
+          mkdir -p test-results
+          uv run pytest -n auto --dist loadscope \
+            --html=test-results/opentdf-rs-abac.html \
+            --self-contained-html \
+            --junitxml=test-results/opentdf-rs-abac.junit.xml \
+            --audit-log-dir test-results/audit-logs \
+            --sdks-encrypt "rust@main go@${GO_CH}" \
+            --sdks-decrypt "rust@main go@${GO_CH}" \
+            --containers tdf \
+            --focus rust \
+            -ra -v \
+            test_abac.py test_policytypes.py \
+            | tee test-results/opentdf-rs-abac.log
+
+      # As above: pytest passes when every case skips, and most of
+      # test_abac.py skips for rust (no ecwrap, ns_grants or obligations).
+      - name: Require attribute policy cases to have passed both ways
+        if: github.event_name != 'workflow_dispatch'
+        working-directory: otdftests/xtest
+        run: |-
+          python3 - <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          rust_go = r"rust@main-go@"
+          go_rust = r"go@[^\]]*-rust@main"
+          required = {
+              "rust encrypts one attribute (autoconfigure), go decrypts":
+                  rf"test_autoconfigure_one_attribute_standard\[(.*-)?{rust_go}",
+              "go encrypts one attribute (autoconfigure), rust decrypts":
+                  rf"test_autoconfigure_one_attribute_standard\[(.*-)?{go_rust}",
+              "rust encrypts an ANY_OF/ALL_OF/HIERARCHY policy, go decrypts":
+                  rf"test_(or|and|hierarchy)_attributes_success\[(.*-)?{rust_go}",
+              "go encrypts an ANY_OF/ALL_OF/HIERARCHY policy, rust decrypts":
+                  rf"test_(or|and|hierarchy)_attributes_success\[(.*-)?{go_rust}",
+          }
+          report = ET.parse("test-results/opentdf-rs-abac.junit.xml")
+          passed = [
+              case.get("name", "")
+              for case in report.iter("testcase")
+              if not any(case.find(t) is not None for t in ("skipped", "failure", "error"))
+          ]
+          missing = [
+              what
+              for what, pattern in required.items()
+              if not any(re.match(pattern, name) for name in passed)
+          ]
+          for what in missing:
+              print(f"::error::attribute policy case did not pass: {what}")
+          print(f"{len(passed)} attribute policy cases passed:")
+          for name in sorted(passed):
+              print(f"  {name}")
+          sys.exit(1 if missing else 0)
+          PY
+
       - name: Upload results
         if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -490,4 +613,8 @@ jobs:
             ${{ steps.run-platform.outputs.platform-log-file }}
             ${{ steps.kas-km1.outputs.log-file }}
             ${{ steps.kas-km2.outputs.log-file }}
+            ${{ steps.kas-alpha.outputs.log-file }}
+            ${{ steps.kas-beta.outputs.log-file }}
+            ${{ steps.kas-gamma.outputs.log-file }}
+            ${{ steps.kas-delta.outputs.log-file }}
           if-no-files-found: ignore
