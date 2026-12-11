@@ -58,6 +58,15 @@ impl AccessPdp {
     /// Attribute and value FQNs are normalized to ASCII lowercase at index
     /// time. `check()` lowercases its inputs to match, so subject-mapping
     /// authors and entitlement-token producers can pass FQNs in any case.
+    ///
+    /// Returns [`PdpError::InvalidAttributeDefinition`] unless, after
+    /// lowercasing:
+    ///
+    /// - every definition FQN is non-empty and no two are equal;
+    /// - every value FQN is `<definition FQN>/value/<name>`, where `name` is
+    ///   non-empty and does not contain `/value/`;
+    /// - no value FQN appears twice, in one definition or across definitions;
+    /// - no definition has the `Unspecified` rule.
     pub fn new(attributes: Vec<Attribute>, _opts: PdpOptions) -> Result<Self, PdpError> {
         let mut attributes_by_def_fqn = HashMap::new();
         let mut parent_def_by_value_fqn = HashMap::new();
@@ -114,8 +123,16 @@ impl AccessPdp {
     /// - `Hierarchy`: the entity holds the action on the highest referenced
     ///   value or any value above it in the definition's ordered list.
     ///
-    /// Unknown value FQNs and unspecified rules both produce a `Deny` /
-    /// error respectively. Action and FQN matching are case-insensitive.
+    /// Unknown value FQNs produce a `Deny` that lists only the unknown FQNs.
+    /// Otherwise each failure names a referenced value the entity lacks the
+    /// action on. Failure order is unspecified. Action and FQN matching are
+    /// ASCII case-insensitive.
+    ///
+    /// Errors only on an empty action name ([`PdpError::InvalidAction`],
+    /// checked first) or an empty resource list
+    /// ([`PdpError::InvalidResource`]). [`new`](Self::new) rejects
+    /// `Unspecified` rules, so `check` never returns
+    /// [`PdpError::UnspecifiedRule`].
     pub fn check(
         &self,
         entitlements: &Entitlements,
@@ -303,9 +320,12 @@ fn hierarchy_rule(
             return Vec::new();
         }
     }
-    // No satisfying entitlement — report failures for every resource value.
+    // No satisfying entitlement — report the resource values the entity lacks the
+    // action on, as the Go reference does. The highest resource value is always one
+    // of them, so the list is never empty.
     resource_value_fqns
         .iter()
+        .filter(|fqn| !value_has_action(entitlements, fqn, action))
         .map(|fqn| EntitlementFailure {
             attribute_value_fqn: fqn.clone(),
             action_name: action.name.clone(),

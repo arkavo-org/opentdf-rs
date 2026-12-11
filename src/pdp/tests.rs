@@ -499,6 +499,37 @@ fn deny_surfaces_failures_for_each_unsatisfied_value() {
     }
 }
 
+// A failing HIERARCHY rule reports only the resource values the entity lacks
+// the action on (as the Go reference does), not every resource value. Found by
+// the Lean model (proofs/pdp, spec gap G3).
+#[test]
+fn hierarchy_failure_lists_only_values_lacking_action() {
+    let pdp = AccessPdp::new(vec![classification_attr()], PdpOptions::default()).unwrap();
+    // Entitled to PUBLIC; resource carries SECRET and PUBLIC. SECRET is the
+    // highest resource value and PUBLIC is below it, so the rule fails, but
+    // only SECRET lacks the action.
+    let e = ents(&[(&val_fqn(NS_BASE, "classification", "public"), &["read"])]);
+    let res = pdp
+        .check(
+            &e,
+            &read(),
+            &[
+                val_fqn(NS_BASE, "classification", "secret"),
+                val_fqn(NS_BASE, "classification", "public"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        res,
+        AccessDecision::Deny {
+            failures: vec![EntitlementFailure {
+                attribute_value_fqn: val_fqn(NS_BASE, "classification", "secret"),
+                action_name: "read".into(),
+            }]
+        }
+    );
+}
+
 // --- Regression tests for the PR-#78 review findings ---
 
 // A caller may construct an Attribute directly (not via

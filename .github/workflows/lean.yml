@@ -1,0 +1,115 @@
+name: Lean PDP model
+
+# Builds the Lean 4 model of the Access PDP (proofs/pdp), checks that every
+# theorem is proved using only Lean's standard axioms, and differentially tests
+# the Rust PDP (src/pdp) against the model's oracle.
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "proofs/**"
+      - "src/pdp/**"
+      - "tests/pdp_lean_oracle.rs"
+      - ".github/workflows/lean.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "proofs/**"
+      - "src/pdp/**"
+      - "tests/pdp_lean_oracle.rs"
+      - ".github/workflows/lean.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # elan release and the SHA-256 of its x86_64 Linux asset (from the release's
+  # asset digest). The Lean release itself is pinned in proofs/pdp/lean-toolchain.
+  ELAN_VERSION: v4.5.0
+  ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+
+jobs:
+  lean:
+    name: lean
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: proofs/pdp
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: cache-elan
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ env.ELAN_VERSION }}-${{ hashFiles('proofs/pdp/lean-toolchain') }}
+
+      - name: install-elan
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL -o "$RUNNER_TEMP/elan.tar.gz" \
+              "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+            echo "${ELAN_SHA256}  $RUNNER_TEMP/elan.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
+            "$RUNNER_TEMP/elan-init" -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: install-lean
+        # elan installs the release pinned in lean-toolchain on first use.
+        run: lean --version
+
+      - name: cache-lake
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: proofs/pdp/.lake
+          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/pdp/lean-toolchain', 'proofs/pdp/lakefile.toml', 'proofs/pdp/lake-manifest.json') }}-${{ hashFiles('proofs/pdp/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lake-${{ hashFiles('proofs/pdp/lean-toolchain', 'proofs/pdp/lakefile.toml', 'proofs/pdp/lake-manifest.json') }}-
+
+      - name: build-proofs
+        # --wfail turns every warning into an error, including
+        # "declaration uses 'sorry'". Pdp/Axioms.lean fails the build if a
+        # theorem depends on a non-standard axiom (sorryAx, native_decide, ...).
+        run: lake build --wfail Pdp
+
+      - name: check-axioms
+        run: ./scripts/check-axioms.sh
+
+      - name: build-oracle
+        run: lake build --wfail pdp-oracle
+
+      - name: setup-rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      # Cargo.lock is not committed today, so resolve it here: the cache keys
+      # below then follow the dependency versions actually built.
+      - name: resolve-lockfile
+        working-directory: .
+        run: test -f Cargo.lock || cargo generate-lockfile
+
+      - name: cache-cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-pdp-oracle-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-pdp-oracle-
+
+      - name: differential-test
+        working-directory: .
+        env:
+          PDP_LEAN_ORACLE: ${{ github.workspace }}/proofs/pdp/.lake/build/bin/pdp-oracle
+        run: cargo test --test pdp_lean_oracle -- --ignored --nocapture
