@@ -33,7 +33,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use opentdf::pdp::{
-    AccessDecision, AccessPdp, Action, Attribute, AttributeRule, PdpError, PdpOptions, Value,
+    AccessDecision, AccessPdp, Action, Attribute, AttributeRule, NormalizedEntitlements, PdpError,
+    PdpOptions, Value,
 };
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
@@ -134,11 +135,20 @@ fn rust_outcome(case: &Case) -> Outcome {
     };
     let entitlements: HashMap<String, Vec<String>> =
         case.entitlements.clone().into_iter().collect();
-    let (result, error_kind, mut failures) = match pdp.check(
-        &entitlements,
-        &Action::new(case.action.clone()),
-        &case.resources,
-    ) {
+    let action = Action::new(case.action.clone());
+    let checked = pdp.check(&entitlements, &action, &case.resources);
+    // check_normalized on entitlements normalized from the owned map (the
+    // other From impl) must give the same answer as check.
+    let normalized = NormalizedEntitlements::from(entitlements);
+    assert_eq!(
+        format!("{:?}", sorted(&checked)),
+        format!(
+            "{:?}",
+            sorted(&pdp.check_normalized(&normalized, &action, &case.resources))
+        ),
+        "check and check_normalized disagree"
+    );
+    let (result, error_kind, mut failures) = match checked {
         Ok(AccessDecision::Allow) => ("allow", None, vec![]),
         Ok(AccessDecision::Deny { failures }) => (
             "deny",
@@ -159,6 +169,23 @@ fn rust_outcome(case: &Case) -> Outcome {
         result: result.into(),
         error_kind,
         failures,
+    }
+}
+
+/// A check result with its failures in a fixed order, for comparing two calls.
+fn sorted(r: &Result<AccessDecision, PdpError>) -> Result<Vec<(String, String)>, String> {
+    match r {
+        Ok(AccessDecision::Allow) => Ok(vec![]),
+        Ok(AccessDecision::Deny { failures }) => {
+            let mut f: Vec<(String, String)> = failures
+                .iter()
+                .map(|f| (f.attribute_value_fqn.clone(), f.action_name.clone()))
+                .collect();
+            f.sort();
+            f.insert(0, ("deny".into(), String::new()));
+            Ok(f)
+        }
+        Err(e) => Err(error_kind(e)),
     }
 }
 

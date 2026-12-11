@@ -73,7 +73,7 @@ mod validators;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{AccessPdp, Entitlements, PdpError, PdpOptions};
+pub use engine::{AccessPdp, Entitlements, NormalizedEntitlements, PdpError, PdpOptions};
 pub use identifier::{
     FullyQualifiedAttribute, FullyQualifiedRegisteredResourceValue, IdentifierError,
 };

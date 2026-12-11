@@ -11,8 +11,8 @@ use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use opentdf::pdp::{
-    AccessPdp, Action, Attribute, AttributeRule, Entitlements, FullyQualifiedAttribute, PdpOptions,
-    Value,
+    AccessPdp, Action, Attribute, AttributeRule, Entitlements, FullyQualifiedAttribute,
+    NormalizedEntitlements, PdpOptions, Value,
 };
 
 const NS: &str = "bench.example.com";
@@ -285,6 +285,21 @@ fn bench_entitlement_set_size(c: &mut Criterion) {
                 black_box(
                     pdp.check(
                         black_box(&entitlements),
+                        black_box(&action),
+                        black_box(&resource),
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+
+        // Entitlements normalized once, outside the loop (#80)
+        let normalized = NormalizedEntitlements::from(&entitlements);
+        group.bench_with_input(BenchmarkId::new("normalized", size), size, |b, _| {
+            b.iter(|| {
+                black_box(
+                    pdp.check_normalized(
+                        black_box(&normalized),
                         black_box(&action),
                         black_box(&resource),
                     )
