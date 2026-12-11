@@ -169,46 +169,37 @@ mod kas_tests {
         // and we'd use KAS to unwrap it for decryption
     }
 
-    #[allow(deprecated)]
     #[tokio::test]
     #[ignore] // Requires KAS server
     async fn test_fetch_kas_ec_public_key() {
-        use opentdf::{fetch_kas_ec_public_key, validate_ec_public_key_pem};
+        use opentdf::kas_discovery::{KasEndpoints, fetch_well_known};
+        use opentdf::kas_key::{build_kas_key_http_client, fetch_kas_ec_public_key_connect};
+        use opentdf::validate_ec_public_key_pem;
 
-        // Use environment variable or default to production server
-        let kas_url =
+        // Platform base URL; the Connect PublicKey URL comes from its well-known document
+        let platform_url =
             std::env::var("KAS_URL").unwrap_or_else(|_| "https://platform.arkavo.net".to_string());
 
-        println!("Fetching EC public key from {}...", kas_url);
+        println!("Fetching EC public key from {} (Connect)...", platform_url);
 
-        let client = opentdf::tls::http_client_builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("Failed to build HTTP client");
+        let discovery = opentdf::tls::http_client().expect("Failed to build HTTP client");
+        let cfg = fetch_well_known(&platform_url, &discovery)
+            .await
+            .expect("Failed to fetch well-known configuration");
+        let endpoints = KasEndpoints::from_config(&cfg).expect("No KAS endpoints advertised");
+        let http = build_kas_key_http_client().expect("Failed to build KAS key client");
 
-        match fetch_kas_ec_public_key(&kas_url, &client).await {
-            Ok(response) => {
-                println!("✓ Successfully fetched EC public key!");
-                println!("  Key ID: {}", response.kid);
-                println!("  Public Key:\n{}", response.public_key);
+        let response = fetch_kas_ec_public_key_connect(&endpoints.public_key_url, &http)
+            .await
+            .expect("Failed to fetch EC public key");
+        println!("  Key ID: {}", response.kid);
 
-                // Validate the key
-                let validated = validate_ec_public_key_pem(&response.public_key)
-                    .expect("Key validation failed");
-                println!("✓ Key validation passed");
-                println!("  Normalized length: {} bytes", validated.len());
-
-                // Verify it's an EC key
-                assert!(
-                    response.kid.contains("ec") || response.kid.contains("secp256"),
-                    "Expected EC key, got: {}",
-                    response.kid
-                );
-            }
-            Err(e) => {
-                panic!("Failed to fetch EC public key: {}", e);
-            }
-        }
+        // The key must parse as a P-256 key. The kid is deployment-chosen
+        // (`ec1`, `e1`, ...), so it says nothing about the algorithm.
+        let validated =
+            validate_ec_public_key_pem(&response.public_key).expect("Key validation failed");
+        assert!(!response.kid.is_empty(), "kid should be populated");
+        println!("✓ EC key validated ({} bytes)", validated.len());
     }
 }
 
