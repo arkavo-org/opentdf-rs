@@ -36,6 +36,8 @@ pub trait PolicyValidator: fmt::Debug + Send + Sync {
 /// - a member that names a policy field only when case is ignored, as Go's
 ///   `encoding/json` matches names (`Uuid`, `DataAttributes`, `KASURL`, and
 ///   Unicode folds such as `di\u{17F}\u{17F}em`);
+/// - an entry with both `kasUrl` and `kasURL`, the two spellings of one
+///   field that Go would decode into it;
 /// - a `uuid` that is missing or not in the hyphenated 8-4-4-4-12 form;
 /// - a missing `body`, or a `body.dataAttributes` that is not an array (or
 ///   `null`, which Go and this crate write for an empty list);
@@ -43,9 +45,9 @@ pub trait PolicyValidator: fmt::Debug + Send + Sync {
 /// - a `dataAttributes` entry that is not `{"attribute": "<value FQN>", ...}`,
 ///   or whose known members have the wrong type.
 ///
-/// The first three rules match the Arkavo platform KAS's strict policy
-/// decoding (opentdf-platform #90), and the `uuid` form its rewrap check
-/// (#89). Members that are not policy fields are allowed at every level:
+/// The first four rules match the Arkavo platform KAS's strict policy
+/// decoding (opentdf-platform #90 and #96), and the `uuid` form its rewrap
+/// check (#89). Members that are not policy fields are allowed at every level:
 /// they are the extension point for deployment-defined markers.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StandardPolicyValidator;
@@ -227,6 +229,8 @@ const BODY_FIELDS: &[&str] = &["dataAttributes", "dissem"];
 /// refused rather than kept as extension members.
 pub(crate) const CONDITION_MEMBERS: &[&str] = &["operator", "value", "type", "conditions"];
 
+/// `kasUrl` is the KAS's name for its field and `kasURL` the Go SDK's; the KAS
+/// accepts either (opentdf-platform #96).
 const ENTRY_FIELDS: &[&str] = &[
     "attribute",
     "displayName",
@@ -260,8 +264,8 @@ fn go_equal_fold(name: &str, field: &str) -> bool {
 }
 
 /// The platform KAS's strict-JSON rules: the root is an object, no object
-/// repeats a member, and members Go decodes into a field are spelled exactly
-/// as that field.
+/// repeats a member, members Go decodes into a field are spelled exactly as
+/// one of that field's names, and no object gives a field twice.
 fn check_strict(root: &Node) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     if !matches!(root, Node::Object(_)) {
@@ -278,6 +282,9 @@ fn check_strict(root: &Node) -> Vec<ValidationError> {
         match node {
             Node::Object(members) => {
                 let mut seen = std::collections::HashSet::new();
+                // Fields given, by lower-case name: Go decodes kasUrl and
+                // kasURL into one field, so an object may use either, not both
+                let mut given = std::collections::HashSet::new();
                 for (name, value) in members {
                     let at = if path.is_empty() {
                         name.clone()
@@ -289,6 +296,15 @@ fn check_strict(root: &Node) -> Vec<ValidationError> {
                             &at,
                             ValidationErrorType::InvalidFormat,
                             format!("member {name:?} is repeated"),
+                        ));
+                    } else if fields.contains(&name.as_str())
+                        // Field names are ASCII, so this folds them as Go does
+                        && !given.insert(name.to_ascii_lowercase())
+                    {
+                        errors.push(error(
+                            &at,
+                            ValidationErrorType::InvalidFormat,
+                            format!("member {name:?} gives a field another member already gave"),
                         ));
                     }
                     if !fields.contains(&name.as_str())
@@ -567,6 +583,28 @@ mod tests {
             format!(
                 r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"a","pubKey":"x"}}]}}}}"#
             ),
+            // kasUrl and kasURL are two spellings of one Go field: either, not both
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"a","kasUrl":"x","kasURL":"y"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"a","kasURL":"x","kasUrl":"y"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"a","kasURL":"x","kasURL":"y"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"a","kasUrl":"x","kas\u0055RL":"y"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"a","kasurl":"x"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"a","\u212AasURL":"x"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"a","ka\u017fURL":"x"}}]}}}}"#
+            ),
             // Not JSON at all
             String::new(),
             format!(r#"{{"uuid":{u}}} {{}}"#),
@@ -591,6 +629,14 @@ mod tests {
                 r#"{{"uuid":{u},"arkavo:components":[{{"id":"video","ID":"x"}}],"body":{{"dataAttributes":[],"dissem":[],"extra":{{"a":1,"A":2}}}}}}"#
             ),
             format!(r#"{{"uuid":{u},"uuıd":"x","uuİd":"y","body":{{}}}}"#),
+            // One spelling per entry, whichever it is
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[{{"attribute":"https://e.example/attr/a/value/b","kasUrl":"x"}},{{"attribute":"https://e.example/attr/a/value/c","kasURL":"y"}},{{"attribute":"https://e.example/attr/a/value/d","kasURL":"z"}}],"dissem":[]}}}}"#
+            ),
+            // An object Go does not decode may hold both
+            format!(
+                r#"{{"uuid":{u},"body":{{"dataAttributes":[],"dissem":[],"extra":{{"kasUrl":"x","kasURL":"y"}}}}}}"#
+            ),
             format!(
                 r#"{{"uuid":{u},"n":{}1{}}}"#,
                 r#"{"a":["#.repeat(50),
@@ -600,9 +646,10 @@ mod tests {
         for ok in &accepted {
             assert_eq!(strict(ok), Ok(()), "{ok}");
         }
-        // The two that also have the standard shape pass the standard validator
-        assert!(standard(&accepted[0]).is_ok());
-        assert!(standard(&accepted[1]).is_ok());
+        // Those that also have the standard shape pass the standard validator
+        for i in [0, 1, 3, 4] {
+            assert!(standard(&accepted[i]).is_ok(), "{}", accepted[i]);
+        }
     }
 
     /// opentdf-platform service/kas/access/policy_uuid_test.go
