@@ -33,7 +33,7 @@ pub struct Namespace {
 
 /// Named action on a resource (e.g. `read`, `create`).
 ///
-/// The PDP matches actions by name only (case-insensitive). Action namespace
+/// The PDP matches actions by name only (ASCII case-insensitive). Action namespace
 /// matching belongs in the entitlement service, which has already resolved
 /// it by the time entitlements reach the PEP.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
