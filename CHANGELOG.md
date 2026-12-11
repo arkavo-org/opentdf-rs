@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.27.0] — 2026-12-11
+
 ### Fixed
 
 - `AccessPdp::check`: when a `Hierarchy` rule fails, the `Deny` failures now list only the resource values the entity lacks the action on, as the OpenTDF platform does. They listed every resource value of the definition, including values the entity holds. Decisions are unchanged: the highest resource value always lacks the action when the rule fails, so the list is never empty.
