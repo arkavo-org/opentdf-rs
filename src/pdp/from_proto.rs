@@ -282,27 +282,52 @@ impl From<&Attribute> for ProtoAttribute {
     }
 }
 
-/// Accepted top-level shapes: a `ListAttributesResponse`, a bare array, or
-/// one attribute.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Catalog {
-    List { attributes: Vec<ProtoAttribute> },
-    Array(Vec<ProtoAttribute>),
-    One(ProtoAttribute),
+/// Members of a `ListAttributesResponse` other than `attributes`; an object
+/// with only these is an empty response, because protojson leaves out an
+/// empty repeated field.
+const LIST_RESPONSE_ONLY_MEMBERS: &[&str] = &["pagination"];
+
+/// Read the top-level shape explicitly rather than by trying each in turn: an
+/// untagged enum would read `{}` (an empty `ListAttributesResponse`) as one
+/// attribute with every field defaulted, and report a misleading error for a
+/// list whose entries are malformed.
+fn catalog_entries(json: &str) -> Result<Vec<ProtoAttribute>, PdpError> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| invalid(e.to_string()))?;
+    let entries = |value: serde_json::Value| {
+        serde_json::from_value::<Vec<ProtoAttribute>>(value).map_err(|e| invalid(e.to_string()))
+    };
+    match parsed {
+        serde_json::Value::Array(_) => entries(parsed),
+        serde_json::Value::Object(mut members) => match members.remove("attributes") {
+            Some(serde_json::Value::Null) => Ok(Vec::new()),
+            Some(list) => entries(list),
+            None if members
+                .keys()
+                .all(|k| LIST_RESPONSE_ONLY_MEMBERS.contains(&k.as_str())) =>
+            {
+                Ok(Vec::new())
+            }
+            None => serde_json::from_value::<ProtoAttribute>(serde_json::Value::Object(members))
+                .map(|one| vec![one])
+                .map_err(|e| invalid(e.to_string())),
+        },
+        other => Err(invalid(format!(
+            "expected a ListAttributesResponse, an array or an attribute, not {other}"
+        ))),
+    }
 }
 
 /// Parse platform protojson into PDP attribute definitions.
 ///
 /// `json` is a `ListAttributesResponse` (`{"attributes": [...]}`), an array
-/// of `policy.Attribute`, or a single one. Inactive definitions and values
-/// are left out. See the [module docs](self) for the rules.
+/// of `policy.Attribute`, or a single one. An object with no `attributes`
+/// member and nothing but `pagination` (`{}` when the platform has no
+/// attributes, since protojson leaves out an empty list) is an empty
+/// response. Inactive definitions and values are left out. See the
+/// [module docs](self) for the rules.
 pub fn attributes_from_protojson(json: &str) -> Result<Vec<Attribute>, PdpError> {
-    let catalog: Catalog = serde_json::from_str(json).map_err(|e| invalid(e.to_string()))?;
-    let protos = match catalog {
-        Catalog::List { attributes } | Catalog::Array(attributes) => attributes,
-        Catalog::One(a) => vec![a],
-    };
+    let protos = catalog_entries(json)?;
     let mut out = Vec::with_capacity(protos.len());
     for p in protos {
         if let Some(a) = p.into_pdp()? {
@@ -401,6 +426,36 @@ mod tests {
         assert_eq!(from_one[0].values[0].fqn, "https://a.com/attr/x/value/v");
         let from_array = attributes_from_protojson(&format!("[{one}]")).unwrap();
         assert_eq!(as_json(&from_one), as_json(&from_array));
+    }
+
+    #[test]
+    fn an_empty_list_response_is_an_empty_catalog() {
+        // protojson leaves out an empty repeated field
+        for json in [
+            "{}",
+            r#"{"pagination":{}}"#,
+            r#"{"pagination":{"total":0}}"#,
+            r#"{"attributes":[]}"#,
+            r#"{"attributes":null}"#,
+            "[]",
+        ] {
+            assert!(
+                attributes_from_protojson(json).unwrap().is_empty(),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_list_reports_the_list_error() {
+        let err = attributes_from_protojson(
+            r#"{"attributes":[{"name":"a","rule":"NOT_A_RULE","namespace":{"name":"e.com"}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("NOT_A_RULE"), "{err}");
+        assert!(attributes_from_protojson(r#"{"attributes":{}}"#).is_err());
+        assert!(attributes_from_protojson("42").is_err());
     }
 
     #[test]
