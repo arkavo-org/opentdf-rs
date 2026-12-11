@@ -190,9 +190,10 @@ def failuresOf (attrs : List Attribute) (E : Entitlements) (act : String) (rs : 
 #guard failuresOf [classification] [] "Read" [cls "secret", "HTTPS://X/Y"]
   == [⟨"https://x/y", "Read"⟩]
 
--- A failing hierarchy lists every referenced value, even a held one (G3).
+-- A failing hierarchy lists only the referenced values the entity lacks the action on,
+-- as Go does (G3): `public` is held, so only `secret` fails.
 #guard failuresOf [classification] [(cls "public", ["read"])] "read" [cls "secret", cls "public"]
-  == [⟨cls "secret", "read"⟩, ⟨cls "public", "read"⟩]
+  == [⟨cls "secret", "read"⟩]
 
 -- ASCII-only case folding: `İ` (U+0130) and `K` (U+212A, Kelvin) are not folded.
 #guard kindOf [⟨"a", .anyOf, ["a/value/İ"]⟩] [("a/value/i", ["read"])] "read"

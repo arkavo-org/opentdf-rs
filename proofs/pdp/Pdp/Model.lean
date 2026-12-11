@@ -166,54 +166,56 @@ def known (p : Policy) (v : Fqn) : Bool := p.defs.any (·.values.contains v)
 definition `d`. -/
 def refsOf (d : Attribute) (rs : List Fqn) : List Fqn := rs.filter (d.values.contains ·)
 
+/-! The rule functions below see the entitlements only through `held v`, which is
+`holds E v act` for the requested action: that is the only way `check` reads them. -/
+
 /-- Hierarchy: walk the definition's values from the highest. The first value that is
 either held or referenced decides: held means the entity holds the action at or above
 the highest referenced value (pass); referenced-but-not-held means it does not (fail).
 If no value is referenced, the rule passes. -/
-def hierarchyPass (E : Entitlements) (act : String) (refs : List Fqn) : List Fqn → Bool
+def hierarchyPass (held : Fqn → Bool) (refs : List Fqn) : List Fqn → Bool
   | [] => true
-  | v :: vs => holds E v act || (!refs.contains v && hierarchyPass E act refs vs)
+  | v :: vs => held v || (!refs.contains v && hierarchyPass held refs vs)
 
 /-- Whether definition `d` passes for its referenced values `refs`. -/
-def rulePasses (E : Entitlements) (act : String) (d : Attribute) (refs : List Fqn) : Bool :=
+def rulePasses (held : Fqn → Bool) (d : Attribute) (refs : List Fqn) : Bool :=
   match d.rule with
-  | .allOf => refs.all (holds E · act)
-  | .anyOf => refs.isEmpty || refs.any (holds E · act)
-  | .hierarchy => hierarchyPass E act refs d.values
+  | .allOf => refs.all held
+  | .anyOf => refs.isEmpty || refs.any held
+  | .hierarchy => hierarchyPass held refs d.values
   -- Unreachable for well-formed policies; fail closed.
   | .unspecified => refs.isEmpty
 
-/-- The failure FQNs definition `d` contributes. `AllOf` lists the referenced values
-the entity lacks the action on. A failing `AnyOf` or `Hierarchy` lists every
-referenced value (spec gap G3: Go lists only the values lacking the action). -/
-def defFailures (E : Entitlements) (act : String) (d : Attribute) (refs : List Fqn) :
-    List Fqn :=
+/-- The failure FQNs definition `d` contributes: none if it passes, otherwise the
+referenced values the entity lacks the action on (as the Go reference does). -/
+def defFailures (held : Fqn → Bool) (d : Attribute) (refs : List Fqn) : List Fqn :=
   match d.rule with
-  | .allOf => refs.filter (fun v => !holds E v act)
-  | _ => if rulePasses E act d refs then [] else refs
+  -- Unreachable for well-formed policies; fail closed.
+  | .unspecified => refs
+  | _ => if rulePasses held d refs then [] else refs.filter (fun v => !held v)
 
-/-- `AccessPdp::check`.
+/-- The decision for normalized resource FQNs `rs`, given which values are held.
+If any FQN is unknown, the result is `deny` listing exactly the unknown ones (spec
+gap G1). Otherwise it is `allow` iff every definition passes its rule on the resource
+values that belong to it; `deny` lists every definition's failures, in policy order,
+then request order. Failure action names are `actName` as given (spec gap G2). -/
+def evaluate (p : Policy) (held : Fqn → Bool) (actName : String) (rs : List Fqn) :
+    Decision :=
+  let fail := fun (v : Fqn) => ({ fqn := v, action := actName } : Failure)
+  let unknown := rs.filter (fun r => !known p r)
+  if unknown ≠ [] then .deny (unknown.map fail)
+  else
+    let fs := p.defs.flatMap fun d => defFailures held d (refsOf d rs)
+    if fs = [] then .allow else .deny (fs.map fail)
 
-* An empty action name is `invalidAction`; otherwise an empty resource list is
-  `invalidResource` (spec gap G5: precedence when both are empty).
-* Resource FQNs are lowercased. If any is unknown, the result is `deny` listing exactly
-  the unknown ones (spec gap G1).
-* Otherwise the result is `allow` iff every definition passes its rule on the resource
-  values that belong to it; `deny` lists every definition's failures, in policy order,
-  then request order.
-* Failure FQNs are normalized; failure action names are the caller's (spec gap G2). -/
+/-- `AccessPdp::check`. An empty action name is `invalidAction`; otherwise an empty
+resource list is `invalidResource` (spec gap G5: precedence when both are empty).
+Otherwise resource FQNs are lowercased and `evaluate`d. -/
 def check (p : Policy) (E : Entitlements) (act : Action) (rs : List Fqn) :
     Except CheckError Decision :=
   if act.name = "" then .error .invalidAction
   else if rs = [] then .error .invalidResource
-  else
-    let rs := rs.map asciiLower
-    let fail := fun (v : Fqn) => ({ fqn := v, action := act.name } : Failure)
-    let unknown := rs.filter (fun r => !known p r)
-    if unknown ≠ [] then .ok (.deny (unknown.map fail))
-    else
-      let fs := p.defs.flatMap fun d => defFailures E act.name d (refsOf d rs)
-      if fs = [] then .ok .allow else .ok (.deny (fs.map fail))
+  else .ok (evaluate p (fun v => holds E v act.name) act.name (rs.map asciiLower))
 
 /-! ## Observations used by the theorems and the oracle -/
 
