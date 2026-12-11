@@ -45,8 +45,8 @@ fn is_valid_object_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// A fully-qualified attribute identifier. FQNs are normalized to lowercase to
-/// match the Go implementation, which lowercases the joined URL.
+/// A fully-qualified attribute identifier. FQNs are normalized to ASCII
+/// lowercase (A-Z only), as `AccessPdp` normalizes them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FullyQualifiedAttribute {
     pub namespace: String,
@@ -67,7 +67,7 @@ impl FullyQualifiedAttribute {
         }
     }
 
-    /// Canonical lowercased FQN string.
+    /// Canonical FQN string, ASCII-lowercased like `AccessPdp` (A-Z only).
     pub fn fqn(&self) -> String {
         let mut s =
             String::with_capacity(self.namespace.len() + self.name.len() + self.value.len() + 32);
@@ -81,7 +81,7 @@ impl FullyQualifiedAttribute {
                 s.push_str(&self.value);
             }
         }
-        s.to_lowercase()
+        s.to_ascii_lowercase()
     }
 
     /// Parse an attribute FQN in any of the three accepted forms.
@@ -92,7 +92,7 @@ impl FullyQualifiedAttribute {
 
         // namespace-only
         if !rest.contains('/') {
-            let ns = rest.to_lowercase();
+            let ns = rest.to_ascii_lowercase();
             if !is_valid_namespace(&ns) {
                 return Err(IdentifierError::InvalidComponent(format!("namespace {ns}")));
             }
@@ -108,7 +108,7 @@ impl FullyQualifiedAttribute {
             .strip_prefix("attr/")
             .ok_or(IdentifierError::InvalidFormat)?;
 
-        let ns = ns.to_lowercase();
+        let ns = ns.to_ascii_lowercase();
         if !is_valid_namespace(&ns) {
             return Err(IdentifierError::InvalidComponent(format!("namespace {ns}")));
         }
@@ -118,8 +118,8 @@ impl FullyQualifiedAttribute {
                 if name.is_empty() || name.contains('/') || value.contains('/') {
                     return Err(IdentifierError::InvalidFormat);
                 }
-                let name = name.to_lowercase();
-                let value = value.to_lowercase();
+                let name = name.to_ascii_lowercase();
+                let value = value.to_ascii_lowercase();
                 if !is_valid_object_name(&name) || !is_valid_object_name(&value) {
                     return Err(IdentifierError::InvalidComponent(format!(
                         "name {name}, value {value}"
@@ -135,7 +135,7 @@ impl FullyQualifiedAttribute {
                 if attr_tail.is_empty() || attr_tail.contains('/') {
                     return Err(IdentifierError::InvalidFormat);
                 }
-                let name = attr_tail.to_lowercase();
+                let name = attr_tail.to_ascii_lowercase();
                 if !is_valid_object_name(&name) {
                     return Err(IdentifierError::InvalidComponent(format!("name {name}")));
                 }
@@ -187,7 +187,7 @@ impl FullyQualifiedRegisteredResourceValue {
         s.push_str(&self.name);
         s.push_str("/value/");
         s.push_str(&self.value);
-        s.to_lowercase()
+        s.to_ascii_lowercase()
     }
 
     pub fn parse(fqn: &str) -> Result<Self, IdentifierError> {
@@ -206,7 +206,7 @@ impl FullyQualifiedRegisteredResourceValue {
                 if maybe_ns == "resm" && after.starts_with("value/") {
                     return Self::parse_no_namespace_form(rest);
                 }
-                (maybe_ns.to_lowercase(), after)
+                (maybe_ns.to_ascii_lowercase(), after)
             }
             None => return Self::parse_no_namespace_form(rest),
         };
@@ -259,7 +259,7 @@ fn split_name_value(after: &str) -> Result<(String, String), IdentifierError> {
     if name.is_empty() || name.contains('/') || value.contains('/') {
         return Err(IdentifierError::InvalidFormat);
     }
-    Ok((name.to_lowercase(), value.to_lowercase()))
+    Ok((name.to_ascii_lowercase(), value.to_ascii_lowercase()))
 }
 
 impl fmt::Display for FullyQualifiedRegisteredResourceValue {
@@ -365,5 +365,20 @@ mod tests {
             FullyQualifiedRegisteredResourceValue::parse("https://demo.com/notresm/foo/value/x")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn fqn_folds_ascii_only_like_access_pdp() {
+        // U+0130 (İ) and U+212A (KELVIN SIGN) keep their case: Unicode
+        // lowercasing would give "i\u{307}" and "k", which AccessPdp never
+        // produces, so a policy built here would never match a request.
+        let attr = FullyQualifiedAttribute::new("Demo.COM", "C", "\u{130}\u{212A}X");
+        assert_eq!(attr.fqn(), "https://demo.com/attr/c/value/\u{130}\u{212A}x");
+        // parse() already refuses non-ASCII names, as the platform does
+        // (attribute names and values match [a-zA-Z0-9_-]).
+        assert!(FullyQualifiedAttribute::parse("https://demo.com/attr/c/value/\u{212A}x").is_err());
+
+        let rr = FullyQualifiedRegisteredResourceValue::new("", "\u{212A}Name", "\u{130}V");
+        assert_eq!(rr.fqn(), "https://resm/\u{212A}name/value/\u{130}v");
     }
 }

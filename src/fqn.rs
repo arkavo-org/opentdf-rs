@@ -98,7 +98,7 @@ impl AttributeFqn {
                 }
                 // Just a namespace, no path
                 return Ok(Self {
-                    namespace: rest.to_lowercase(),
+                    namespace: rest.to_ascii_lowercase(),
                     name: String::new(),
                     value: None,
                 });
@@ -118,7 +118,7 @@ impl AttributeFqn {
             });
         }
 
-        let namespace = namespace.to_lowercase(); // Case-insensitive
+        let namespace = namespace.to_ascii_lowercase(); // Case-insensitive
 
         // If path uses standard /attr/ structure (or rules require it), parse attr/<name>[/value/<value>]
         if rules.require_attr_structure || path.starts_with("attr/") {
@@ -199,7 +199,7 @@ impl AttributeFqn {
     /// Create an FQN for a namespace only
     pub fn namespace(ns: &str) -> Self {
         Self {
-            namespace: ns.to_lowercase(),
+            namespace: ns.to_ascii_lowercase(),
             name: String::new(),
             value: None,
         }
@@ -208,7 +208,7 @@ impl AttributeFqn {
     /// Create an FQN for an attribute (namespace + name)
     pub fn attribute(ns: &str, name: &str) -> Self {
         Self {
-            namespace: ns.to_lowercase(),
+            namespace: ns.to_ascii_lowercase(),
             name: name.to_string(),
             value: None,
         }
@@ -217,7 +217,7 @@ impl AttributeFqn {
     /// Create an FQN for an attribute value (namespace + name + value)
     pub fn with_value(ns: &str, name: &str, value: &str) -> Self {
         Self {
-            namespace: ns.to_lowercase(),
+            namespace: ns.to_ascii_lowercase(),
             name: name.to_string(),
             value: Some(value.to_string()),
         }
@@ -369,7 +369,7 @@ impl NamespaceRegistry {
     /// Register a namespace
     pub fn register(&mut self, namespace: &str) -> &mut Self {
         self.namespaces.insert(
-            namespace.to_lowercase(),
+            namespace.to_ascii_lowercase(),
             NamespaceInfo {
                 name: namespace.to_string(),
                 description: None,
@@ -381,7 +381,7 @@ impl NamespaceRegistry {
     /// Register a namespace with description
     pub fn register_with_description(&mut self, namespace: &str, description: &str) -> &mut Self {
         self.namespaces.insert(
-            namespace.to_lowercase(),
+            namespace.to_ascii_lowercase(),
             NamespaceInfo {
                 name: namespace.to_string(),
                 description: Some(description.to_string()),
@@ -392,12 +392,13 @@ impl NamespaceRegistry {
 
     /// Check if a namespace is registered
     pub fn is_registered(&self, namespace: &str) -> bool {
-        self.namespaces.contains_key(&namespace.to_lowercase())
+        self.namespaces
+            .contains_key(&namespace.to_ascii_lowercase())
     }
 
     /// Get namespace info
     pub fn get(&self, namespace: &str) -> Option<&NamespaceInfo> {
-        self.namespaces.get(&namespace.to_lowercase())
+        self.namespaces.get(&namespace.to_ascii_lowercase())
     }
 }
 
