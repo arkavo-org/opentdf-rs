@@ -66,6 +66,7 @@
 //! ```
 
 mod engine;
+pub mod from_proto;
 mod identifier;
 mod types;
 mod validators;
