@@ -5,6 +5,7 @@ use wasm_bindgen::prelude::*;
 
 mod kas;
 mod kas_trust;
+pub mod pdp;
 /// WebCrypto RSA-OAEP operations via browser's SubtleCrypto API
 pub mod webcrypto;
 

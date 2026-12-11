@@ -20,7 +20,9 @@
 //!
 //! The PDP has no I/O and builds for `wasm32-unknown-unknown` and
 //! `wasm32-wasip1` with `default-features = false`, for browser and
-//! edge-worker PEPs.
+//! edge-worker PEPs. The `opentdf-wasm` package exposes it to JavaScript as
+//! the `AccessPdp` class, built from platform protojson
+//! ([`from_proto`]).
 //!
 //! # Example
 //!
