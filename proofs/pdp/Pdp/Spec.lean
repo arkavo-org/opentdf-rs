@@ -4,9 +4,10 @@ import Pdp.Lemmas
 /-!
 # Security properties of the Access PDP
 
-The statements in this file are the specification. Each theorem assumes `WellFormed`
-only where it is needed; dropping the hypothesis elsewhere makes the statement
-stronger.
+The statements in this file are the specification. Theorems that do not assume
+`WellFormed` hold for every policy, which makes them stronger. `allow_iff_rules_pass`
+and `rule_failures_sound` keep the approved `WellFormed` hypothesis (as `_hwf`) although
+their proofs do not use it.
 -/
 
 namespace Pdp
@@ -211,13 +212,14 @@ theorem check_invalidResource_iff :
 /-! ## 3. Invariants behind `engine.rs`'s unreachable branches -/
 
 /-- No definition of a well-formed policy has the `Unspecified` rule
-(why `engine.rs:192` cannot run). -/
+(why the `AttributeRule::Unspecified` arm in `AccessPdp::check` cannot run). -/
 theorem wf_no_unspecified (hwf : WellFormed p) {d : Attribute} (hd : d ∈ p.defs) :
     d.rule ≠ .unspecified := by
   exact hwf.rule_specified d hd
 
 /-- Every known value FQN is a value of exactly one definition, and that definition is
-its parent (why `engine.rs:276` cannot run). -/
+its parent (why the "value not in the definition" branch of `hierarchy_rule` cannot
+run). -/
 theorem wf_unique_parent (hwf : WellFormed p) {v : Fqn} (hv : Known p v) :
     ∃ d ∈ p.defs, v ∈ d.values ∧ IsValueOf d.fqn v ∧
       ∀ d' ∈ p.defs, v ∈ d'.values → d' = d := by
