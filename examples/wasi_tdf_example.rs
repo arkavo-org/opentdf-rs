@@ -30,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             attributes: vec![attr_policy],
             dissem: Vec::new(),
         },
+        extensions: Default::default(),
     };
     println!("Policy created with UUID: {}", policy.uuid);
     println!("Policy attribute: {}\n", attr_id);

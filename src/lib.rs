@@ -47,6 +47,7 @@ pub mod fqn;
 pub mod manifest;
 pub mod pdp;
 mod policy;
+mod policy_validation;
 mod tdf;
 
 // Fail loudly at compile time when a KAS client feature is enabled with
@@ -153,10 +154,11 @@ pub use error::OpenTdfError;
 
 // Policy types
 pub use policy::{
-    AttributeCondition, AttributeIdentifier, AttributePolicy, AttributeValue, FqnError,
-    FqnErrorKind, LogicalOperator, Operator, Policy, PolicyBody, PolicyBuilder, PolicyError,
-    ValidationError, ValidationErrorType,
+    AttributeCondition, AttributeIdentifier, AttributePolicy, AttributeValue, DataAttribute,
+    FqnError, FqnErrorKind, LogicalOperator, Operator, Policy, PolicyBody, PolicyBuilder,
+    PolicyError, ValidationError, ValidationErrorType,
 };
+pub use policy_validation::{PermissivePolicyValidator, PolicyValidator, StandardPolicyValidator};
 
 // FQN types
 pub use fqn::{AttributeFqn, FqnValidationRules, NamespaceRegistry};

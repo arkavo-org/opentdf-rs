@@ -49,6 +49,10 @@ use crate::manifest::{
 };
 #[cfg(feature = "kas-client")]
 use crate::policy::Policy;
+#[cfg(feature = "kas-client")]
+use crate::policy_validation::{
+    PolicyValidator, StandardPolicyValidator, error_messages, policy_json_for_tdf,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use opentdf_crypto::EncryptionError;
 #[cfg(any(feature = "kas-client", test))]
@@ -56,6 +60,8 @@ use opentdf_crypto::TdfEncryption;
 #[cfg(feature = "kas-client")]
 use opentdf_crypto::calculate_policy_binding;
 use opentdf_protocol::tdf_cbor as protocol_cbor;
+#[cfg(feature = "kas-client")]
+use std::sync::Arc;
 use thiserror::Error;
 
 // Re-export protocol constants, key tables, enum tables, and pure-data types.
@@ -215,6 +221,7 @@ pub struct TdfCborBuilder {
     kas_public_key_pem: Option<String>,
     kas_key_id: Option<String>,
     policy: Option<Policy>,
+    policy_validator: Arc<dyn PolicyValidator>,
     mime_type: Option<String>,
     include_created: bool,
 }
@@ -231,6 +238,7 @@ impl TdfCbor {
             kas_public_key_pem: None,
             kas_key_id: None,
             policy: None,
+            policy_validator: Arc::new(StandardPolicyValidator),
             mime_type: None,
             include_created: true,
         }
@@ -375,6 +383,18 @@ impl TdfCborBuilder {
         self
     }
 
+    /// Check the policy with `validator` before it is written.
+    ///
+    /// The default, [`StandardPolicyValidator`](crate::StandardPolicyValidator),
+    /// refuses anything but the standard OpenTDF policy a platform KAS reads.
+    /// Pass [`PermissivePolicyValidator`](crate::PermissivePolicyValidator), or
+    /// a validator of your own, to write another policy format.
+    #[must_use]
+    pub fn policy_validator(mut self, validator: impl PolicyValidator + 'static) -> Self {
+        self.policy_validator = Arc::new(validator);
+        self
+    }
+
     /// Set the MIME type of the original data
     #[must_use]
     pub fn mime_type(mut self, mime_type: &str) -> Self {
@@ -408,8 +428,12 @@ impl TdfCborBuilder {
         let payload_key = tdf_encryption.payload_key();
 
         // Create policy binding
-        let policy_json = serde_json::to_string(&policy)
-            .map_err(|e| TdfCborError::EncodingError(e.to_string()))?;
+        let policy_json = policy_json_for_tdf(&policy, &*self.policy_validator).map_err(|e| {
+            TdfCborError::EncodingError(format!(
+                "policy refused: {}",
+                error_messages(&e).join("; ")
+            ))
+        })?;
         let policy_b64 = BASE64.encode(policy_json.as_bytes());
 
         // Calculate policy binding hash
@@ -598,7 +622,7 @@ mod tests {
     #[test]
     fn test_create_cbor_envelope() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -626,7 +650,7 @@ mod tests {
     #[test]
     fn test_cbor_roundtrip() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -666,7 +690,7 @@ mod tests {
     #[test]
     fn test_policy_binding_matches_manifest_policy() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -696,7 +720,7 @@ mod tests {
     #[test]
     fn test_builder_missing_kas_url() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -762,7 +786,7 @@ mod tests {
     #[cfg(feature = "kas-client")]
     #[test]
     fn tdf_cbor_writes_12_byte_method_iv_and_decrypts() {
-        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
+        let policy = Policy::new(uuid::Uuid::new_v4().to_string(), vec![], vec![]);
         let (private_pem, public_pem) = generate_test_ec_key_pair();
 
         let container = TdfCbor::encrypt(b"twelve byte iv")

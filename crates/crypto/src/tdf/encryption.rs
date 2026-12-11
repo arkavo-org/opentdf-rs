@@ -43,6 +43,10 @@ pub enum EncryptionError {
     #[error("Segment error: {0}")]
     SegmentError(String),
 
+    /// The policy validator refused the policy, with the reasons.
+    #[error("Policy refused: {0}")]
+    PolicyRefused(String),
+
     /// A segment decrypted under the payload key, but its GCM tag is not the
     /// one the manifest lists for it: the segment was swapped, reordered or
     /// replaced, or the manifest's segment hash was edited.

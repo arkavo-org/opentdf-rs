@@ -68,18 +68,41 @@ impl WasmResult {
 /// * `data` - Base64-encoded data to encrypt
 /// * `kas_url` - KAS (Key Access Service) URL
 /// * `policy_json` - JSON string containing the policy
+/// * `policy_validation` - optional: `"standard"` (the default) accepts only
+///   the standard OpenTDF policy a platform KAS reads, with attribute value
+///   FQN entries; `"permissive"` accepts any JSON object, such as this
+///   crate's operator and logical conditions
 ///
 /// # Returns
 /// Promise resolving to WasmResult with base64-encoded TDF archive
 #[wasm_bindgen]
-pub async fn tdf_create(data: String, kas_url: String, policy_json: String) -> WasmResult {
-    match _tdf_create_impl(&data, &kas_url, &policy_json).await {
+pub async fn tdf_create(
+    data: String,
+    kas_url: String,
+    policy_json: String,
+    policy_validation: Option<String>,
+) -> WasmResult {
+    let validator: Box<dyn PolicyValidator> = match policy_validation.as_deref() {
+        None | Some("standard") => Box::new(StandardPolicyValidator),
+        Some("permissive") => Box::new(PermissivePolicyValidator),
+        Some(other) => {
+            return WasmResult::err(format!(
+                "Unknown policy_validation {other:?}: use \"standard\" or \"permissive\""
+            ));
+        }
+    };
+    match _tdf_create_impl(&data, &kas_url, &policy_json, &*validator).await {
         Ok(result) => WasmResult::ok(result),
         Err(e) => WasmResult::err(e),
     }
 }
 
-async fn _tdf_create_impl(data: &str, kas_url: &str, policy_json: &str) -> Result<String, String> {
+async fn _tdf_create_impl(
+    data: &str,
+    kas_url: &str,
+    policy_json: &str,
+    validator: &dyn PolicyValidator,
+) -> Result<String, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
     // Step 1: Fetch KAS public key from the server
@@ -90,12 +113,11 @@ async fn _tdf_create_impl(data: &str, kas_url: &str, policy_json: &str) -> Resul
         .decode(data)
         .map_err(|e| format!("Failed to decode data: {}", e))?;
 
-    // Step 3: Parse and validate policy
+    // Step 3: Parse the policy (checked against the standard in step 9).
+    // Policy::validate is not used: it requires a dissem list whenever there
+    // are attributes, which the OpenTDF specification does not.
     let policy: Policy =
         serde_json::from_str(policy_json).map_err(|e| format!("Failed to parse policy: {}", e))?;
-    policy
-        .validate()
-        .map_err(|e| format!("Invalid policy: {}", e))?;
 
     // Step 4: Create TDF encryption instance with generated keys
     let tdf_encryption =
@@ -124,15 +146,27 @@ async fn _tdf_create_impl(data: &str, kas_url: &str, policy_json: &str) -> Resul
     manifest.encryption_information.method.algorithm = "AES-256-GCM".to_string();
     manifest.encryption_information.method.iv = String::new(); // Segments have their own IVs
 
-    // Step 9: Set policy on manifest
-    manifest
-        .set_policy(&policy)
-        .map_err(|e| format!("Failed to set policy: {}", e))?;
-
-    // Step 10: Generate policy binding
+    // Step 9: Serialize the policy once, check it with the caller's
+    // validator, then store and bind exactly those bytes
     let policy_json_bytes = policy
         .to_json()
         .map_err(|e| format!("Failed to serialize policy: {}", e))?;
+    validator
+        .validate(&policy_json_bytes)
+        .map_err(|e| match e {
+            PolicyError::ValidationFailed(errors) => format!(
+                "Policy is not a standard OpenTDF policy: {}",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            other => format!("Policy refused: {}", other),
+        })?;
+    manifest.set_policy_raw(&policy_json_bytes);
+
+    // Step 10: Generate policy binding
 
     manifest.encryption_information.key_access[0]
         .generate_policy_binding_raw(&policy_json_bytes, tdf_encryption.payload_key())

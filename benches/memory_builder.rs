@@ -26,6 +26,7 @@ fn create_test_policy() -> Policy {
             attributes: vec![attr_policy],
             dissem: Vec::new(),
         },
+        extensions: Default::default(),
     }
 }
 

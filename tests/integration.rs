@@ -155,6 +155,7 @@ fn test_create_and_read_encrypted_archive() -> Result<(), Box<dyn std::error::Er
             ],
             dissem: vec!["user@example.com".to_string()],
         },
+        extensions: Default::default(),
     };
     manifest.set_policy(&policy)?;
 
@@ -246,6 +247,7 @@ fn test_encrypted_archive_with_policy_verification() -> Result<(), Box<dyn std::
             ],
             dissem: vec!["user@example.com".to_string()],
         },
+        extensions: Default::default(),
     };
     manifest.set_policy(&policy)?;
 

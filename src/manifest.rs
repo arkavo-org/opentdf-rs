@@ -337,6 +337,7 @@ mod tests {
                 attributes: vec![],
                 dissem: vec!["user@example.com".to_string()],
             },
+            extensions: Default::default(),
         };
         let key = b"test-key-for-hmac";
 
@@ -444,6 +445,7 @@ mod tests {
                 attributes: vec![],
                 dissem: vec!["user@example.com".to_string()],
             },
+            extensions: Default::default(),
         };
 
         manifest.set_policy(&policy).unwrap();
