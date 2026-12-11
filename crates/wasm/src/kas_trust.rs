@@ -1,14 +1,16 @@
-//! Trust decisions for the KAS URL named by a TDF manifest
+//! Trust decisions for the KAS URLs named by a TDF manifest
 //!
 //! A TDF is untrusted input, and its manifest names the KAS that holds the
 //! key. Decrypting means sending the caller's OAuth bearer token to that KAS,
 //! so the manifest must never be allowed to choose where the token goes. The
-//! caller supplies the KAS origins it trusts, and the manifest's URL is used
+//! caller supplies the KAS origins it trusts, and a manifest's URL is used
 //! only when its origin is one of them.
 //!
 //! Everything here is pure (no `web_sys`), so it is unit-tested on the host.
 
 use opentdf::TdfManifest;
+use opentdf::key_split::split_groups;
+use opentdf_protocol::kas::CONNECT_REWRAP_PROCEDURE;
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -38,8 +40,8 @@ pub enum KasTrustError {
 
 /// A rewrap endpoint on an allowlisted KAS origin
 ///
-/// Only [`trusted_rewrap_endpoint`] constructs this, so a function that takes
-/// one can only send to a KAS the caller trusts.
+/// Only [`TrustedKas::rewrap_endpoint`] constructs this, so a function that
+/// takes one can only send to a KAS the caller trusts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedRewrapEndpoint(String);
 
@@ -50,83 +52,124 @@ impl TrustedRewrapEndpoint {
     }
 }
 
+/// The KAS origins the caller trusts with its bearer token
+#[derive(Debug)]
+pub struct TrustedKas {
+    allowed: Vec<KasOrigin>,
+}
+
+impl TrustedKas {
+    /// Parse the caller's allowlist
+    ///
+    /// Every entry must use `https`; `http` is accepted only for loopback
+    /// hosts (`localhost`, `127.0.0.0/8`, `::1`). Entries carrying userinfo
+    /// are rejected. Only an entry's origin (scheme, host and port, with
+    /// default ports filled in) is used; its path is ignored. An empty
+    /// allowlist is an error, and so is a malformed entry: it is a
+    /// configuration mistake the caller should hear about.
+    pub fn new(allowed_kas_urls: &[String]) -> Result<Self, KasTrustError> {
+        if allowed_kas_urls.is_empty() {
+            return Err(KasTrustError::EmptyAllowlist);
+        }
+        let allowed = allowed_kas_urls
+            .iter()
+            .map(|entry| {
+                let invalid = |reason: String| KasTrustError::InvalidAllowlistEntry {
+                    entry: entry.clone(),
+                    reason,
+                };
+                let url = Url::parse(entry).map_err(|e| invalid(e.to_string()))?;
+                kas_origin(&url).map_err(invalid)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { allowed })
+    }
+
+    /// The Connect rewrap endpoint for a key access object's KAS URL, or why
+    /// it may not be contacted
+    ///
+    /// The URL is accepted only if its origin equals the origin of an
+    /// allowlist entry. The comparison is made on parsed URLs, never on
+    /// string prefixes. The same scheme rule applies as for the allowlist;
+    /// userinfo, a query or a fragment is refused.
+    ///
+    /// The KAS serves Connect at the root of its origin, so the endpoint is
+    /// `<origin>/kas.AccessService/Rewrap` and the URL's path is dropped, as
+    /// the Go SDK does (`parseBaseURL`): `https://kas.example.com`,
+    /// `https://kas.example.com/kas` and `https://kas.example.com/kas/`
+    /// resolve to the same endpoint.
+    pub fn rewrap_endpoint(&self, kas_url: &str) -> Result<TrustedRewrapEndpoint, KasTrustError> {
+        let invalid = |reason: String| KasTrustError::InvalidManifestUrl { reason };
+        let url = Url::parse(kas_url).map_err(|e| invalid(e.to_string()))?;
+        let origin = kas_origin(&url).map_err(invalid)?;
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(invalid("must not contain a query or fragment".to_string()));
+        }
+        let serialized = url.origin().ascii_serialization();
+        if !self.allowed.contains(&origin) {
+            return Err(KasTrustError::UntrustedKas { origin: serialized });
+        }
+        // Serialized from the parsed URL, not from the manifest's string, so
+        // the URL that is fetched is the URL that was checked.
+        Ok(TrustedRewrapEndpoint(format!(
+            "{serialized}{CONNECT_REWRAP_PROCEDURE}"
+        )))
+    }
+}
+
+/// One key access object the caller may rewrap: its index in the manifest's
+/// `keyAccess` list and the trusted endpoint of its KAS
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedKeyAccess {
+    pub index: usize,
+    pub endpoint: TrustedRewrapEndpoint,
+}
+
+/// The key access objects to try for each key split of a TDF, or refuse
+///
+/// A TDF's payload key is the XOR of one share per split (`sid`); the key
+/// access objects of a split hold the same share for different KAS keys, so
+/// any one of them unlocks it. This keeps, for each split in manifest order,
+/// the objects whose KAS is trusted, in manifest order. A split with no
+/// trusted object fails with the error of its first object, before any KAS
+/// is contacted.
+pub fn trusted_split_plan(
+    manifest: &TdfManifest,
+    trusted: &TrustedKas,
+) -> Result<Vec<Vec<TrustedKeyAccess>>, KasTrustError> {
+    let groups = split_groups(manifest);
+    if groups.is_empty() {
+        return Err(KasTrustError::NoKeyAccess);
+    }
+    let key_access = &manifest.encryption_information.key_access;
+    groups
+        .iter()
+        .map(|group| {
+            let mut first_error = None;
+            let mut usable = Vec::new();
+            for &index in &group.key_access_indexes {
+                match trusted.rewrap_endpoint(&key_access[index].url) {
+                    Ok(endpoint) => usable.push(TrustedKeyAccess { index, endpoint }),
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            match (usable.is_empty(), first_error) {
+                (true, Some(e)) => Err(e),
+                (true, None) => Err(KasTrustError::NoKeyAccess),
+                (false, _) => Ok(usable),
+            }
+        })
+        .collect()
+}
+
 /// Scheme, host and port of a KAS URL, with the default port filled in
 #[derive(Debug, PartialEq, Eq)]
 struct KasOrigin {
     scheme: String,
     host: Host<String>,
     port: u16,
-}
-
-/// Resolve the rewrap endpoint for a TDF, or refuse
-///
-/// The KAS URL is read from the manifest's first key access entry and is
-/// accepted only if its origin (scheme, host and port, with default ports
-/// filled in) equals the origin of an entry of `allowed_kas_urls`. The
-/// comparison is made on parsed URLs, never on string prefixes.
-///
-/// Both the manifest URL and every allowlist entry must use `https`; `http`
-/// is accepted only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
-/// URLs carrying userinfo are rejected, as is a manifest URL with a query or
-/// fragment. An empty allowlist rejects every TDF.
-///
-/// Only the origin of an allowlist entry is compared; its path is ignored, and
-/// the path of the manifest URL is kept.
-pub fn trusted_rewrap_endpoint(
-    manifest: &TdfManifest,
-    allowed_kas_urls: &[String],
-) -> Result<TrustedRewrapEndpoint, KasTrustError> {
-    let allowed = parse_allowlist(allowed_kas_urls)?;
-
-    let key_access = manifest
-        .encryption_information
-        .key_access
-        .first()
-        .ok_or(KasTrustError::NoKeyAccess)?;
-
-    let kas_url = Url::parse(&key_access.url).map_err(|e| KasTrustError::InvalidManifestUrl {
-        reason: e.to_string(),
-    })?;
-    let origin =
-        kas_origin(&kas_url).map_err(|reason| KasTrustError::InvalidManifestUrl { reason })?;
-
-    // The rewrap path is appended to the URL's path, so a query or fragment
-    // would swallow it.
-    if kas_url.query().is_some() || kas_url.fragment().is_some() {
-        return Err(KasTrustError::InvalidManifestUrl {
-            reason: "must not contain a query or fragment".to_string(),
-        });
-    }
-
-    if !allowed.contains(&origin) {
-        return Err(KasTrustError::UntrustedKas {
-            origin: kas_url.origin().ascii_serialization(),
-        });
-    }
-
-    Ok(TrustedRewrapEndpoint(rewrap_endpoint(&kas_url)))
-}
-
-/// Parse every allowlist entry into an origin, failing on the first bad one
-///
-/// A malformed entry is an error rather than a skipped entry: it is a
-/// configuration mistake the caller should hear about.
-fn parse_allowlist(allowed_kas_urls: &[String]) -> Result<Vec<KasOrigin>, KasTrustError> {
-    if allowed_kas_urls.is_empty() {
-        return Err(KasTrustError::EmptyAllowlist);
-    }
-
-    allowed_kas_urls
-        .iter()
-        .map(|entry| {
-            let invalid = |reason: String| KasTrustError::InvalidAllowlistEntry {
-                entry: entry.clone(),
-                reason,
-            };
-            let url = Url::parse(entry).map_err(|e| invalid(e.to_string()))?;
-            kas_origin(&url).map_err(invalid)
-        })
-        .collect()
 }
 
 /// Extract the origin of a KAS URL, enforcing the scheme and userinfo rules
@@ -169,17 +212,6 @@ fn kas_origin(url: &Url) -> Result<KasOrigin, String> {
     })
 }
 
-/// Append the rewrap path to a KAS base URL
-///
-/// The endpoint is serialized from the parsed URL, not from the string that
-/// was in the manifest, so the URL that is fetched is the URL that was checked.
-fn rewrap_endpoint(kas_url: &Url) -> String {
-    let mut endpoint = kas_url.clone();
-    let path = format!("{}/v2/rewrap", kas_url.path().trim_end_matches('/'));
-    endpoint.set_path(&path);
-    endpoint.into()
-}
-
 // Each test carries both attributes so it runs under `cargo test` on the host
 // and under `wasm-pack test`, which only collects `wasm_bindgen_test`s.
 #[cfg(test)]
@@ -197,8 +229,34 @@ mod tests {
     }
 
     fn resolve(kas_url: &str, allowed: &[&str]) -> Result<String, KasTrustError> {
-        trusted_rewrap_endpoint(&manifest_for(kas_url), &allow(allowed))
+        TrustedKas::new(&allow(allowed))?
+            .rewrap_endpoint(kas_url)
             .map(|endpoint| endpoint.as_str().to_string())
+    }
+
+    fn plan(manifest: &TdfManifest, allowed: &[&str]) -> Result<Vec<Vec<usize>>, KasTrustError> {
+        let trusted = TrustedKas::new(&allow(allowed))?;
+        trusted_split_plan(manifest, &trusted).map(|groups| {
+            groups
+                .iter()
+                .map(|g| g.iter().map(|k| k.index).collect())
+                .collect()
+        })
+    }
+
+    fn with_key_access(urls_and_sids: &[(&str, Option<&str>)]) -> TdfManifest {
+        use opentdf::manifest::KeyAccess;
+
+        let mut manifest = manifest_for(KAS);
+        manifest.encryption_information.key_access = urls_and_sids
+            .iter()
+            .map(|(url, sid)| {
+                let mut kao = KeyAccess::new(url.to_string());
+                kao.sid = sid.map(str::to_string);
+                kao
+            })
+            .collect();
+        manifest
     }
 
     fn assert_untrusted(kas_url: &str, allowed: &[&str]) {
@@ -222,32 +280,50 @@ mod tests {
     fn exact_origin_match_is_trusted() {
         assert_eq!(
             resolve("https://kas.example.com", &[KAS]).unwrap(),
-            "https://kas.example.com/v2/rewrap"
+            "https://kas.example.com/kas.AccessService/Rewrap"
         );
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn rewrap_path_is_appended_to_the_manifest_path() {
-        for (kas_url, expected) in [
+    fn rewrap_is_the_connect_procedure_at_the_kas_origin() {
+        // The three URL shapes of #119: a platform root (platform.arkavo.net
+        // advertises its KAS without /kas), the /kas path the SDKs write, and
+        // a local platform. The path is dropped, as the Go SDK does.
+        for (kas_url, allowed, expected) in [
             (
-                "https://kas.example.com",
-                "https://kas.example.com/v2/rewrap",
-            ),
-            (
-                "https://kas.example.com/",
-                "https://kas.example.com/v2/rewrap",
+                "https://platform.arkavo.net",
+                "https://platform.arkavo.net",
+                "https://platform.arkavo.net/kas.AccessService/Rewrap",
             ),
             (
                 "https://kas.example.com/kas",
-                "https://kas.example.com/kas/v2/rewrap",
+                KAS,
+                "https://kas.example.com/kas.AccessService/Rewrap",
+            ),
+            (
+                "http://localhost:8080/kas",
+                "http://localhost:8080",
+                "http://localhost:8080/kas.AccessService/Rewrap",
+            ),
+            (KAS, KAS, "https://kas.example.com/kas.AccessService/Rewrap"),
+            (
+                "https://kas.example.com/",
+                KAS,
+                "https://kas.example.com/kas.AccessService/Rewrap",
             ),
             (
                 "https://kas.example.com/kas/",
-                "https://kas.example.com/kas/v2/rewrap",
+                KAS,
+                "https://kas.example.com/kas.AccessService/Rewrap",
+            ),
+            (
+                "https://kas.example.com:8443/kas",
+                "https://kas.example.com:8443",
+                "https://kas.example.com:8443/kas.AccessService/Rewrap",
             ),
         ] {
-            assert_eq!(resolve(kas_url, &[KAS]).unwrap(), expected, "{kas_url}");
+            assert_eq!(resolve(kas_url, &[allowed]).unwrap(), expected, "{kas_url}");
         }
     }
 
@@ -260,7 +336,7 @@ mod tests {
                 &["https://kas.example.com/other/"]
             )
             .unwrap(),
-            "https://kas.example.com/kas/v2/rewrap"
+            "https://kas.example.com/kas.AccessService/Rewrap"
         );
     }
 
@@ -273,7 +349,7 @@ mod tests {
                 &["https://kas-a.example.com", "https://kas-b.example.com"]
             )
             .unwrap(),
-            "https://kas-b.example.com/kas/v2/rewrap"
+            "https://kas-b.example.com/kas.AccessService/Rewrap"
         );
     }
 
@@ -352,10 +428,10 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn backslash_and_control_characters_do_not_confuse_the_host() {
         // A backslash is a path separator in http(s) URLs, so the host is
-        // kas.example.com and the rest is path.
+        // kas.example.com and the rest is path, which is dropped.
         assert_eq!(
             resolve("https://kas.example.com\\@evil.com", &[KAS]).unwrap(),
-            "https://kas.example.com/@evil.com/v2/rewrap"
+            "https://kas.example.com/kas.AccessService/Rewrap"
         );
         // Here the host is evil.com.
         assert_untrusted("https://evil.com\\@kas.example.com", &[KAS]);
@@ -369,7 +445,7 @@ mod tests {
     fn dot_segments_cannot_escape_the_origin() {
         assert_eq!(
             resolve("https://kas.example.com/a/../../kas", &[KAS]).unwrap(),
-            "https://kas.example.com/kas/v2/rewrap"
+            "https://kas.example.com/kas.AccessService/Rewrap"
         );
     }
 
@@ -378,7 +454,7 @@ mod tests {
     fn host_comparison_is_case_insensitive() {
         assert_eq!(
             resolve("HTTPS://KAS.Example.COM/kas", &[KAS]).unwrap(),
-            "https://kas.example.com/kas/v2/rewrap"
+            "https://kas.example.com/kas.AccessService/Rewrap"
         );
         assert!(resolve("https://kas.example.com/kas", &["https://KAS.EXAMPLE.COM"]).is_ok());
     }
@@ -413,7 +489,7 @@ mod tests {
             let allowed = kas_url.trim_end_matches("/kas");
             assert_eq!(
                 resolve(kas_url, &[allowed]).unwrap(),
-                format!("{kas_url}/v2/rewrap")
+                format!("{allowed}/kas.AccessService/Rewrap")
             );
         }
     }
@@ -522,26 +598,43 @@ mod tests {
     fn empty_key_access_is_an_error() {
         let mut manifest = manifest_for(KAS);
         manifest.encryption_information.key_access.clear();
-        assert_eq!(
-            trusted_rewrap_endpoint(&manifest, &allow(&[KAS])),
-            Err(KasTrustError::NoKeyAccess)
-        );
+        assert_eq!(plan(&manifest, &[KAS]), Err(KasTrustError::NoKeyAccess));
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn only_the_first_key_access_entry_selects_the_kas() {
-        use opentdf::manifest::KeyAccess;
+    fn untrusted_key_access_objects_are_never_planned() {
+        // One share held by an untrusted and a trusted KAS: only the trusted
+        // object is planned.
+        let manifest = with_key_access(&[("https://evil.com", None), (KAS, None)]);
+        assert_eq!(plan(&manifest, &[KAS]).unwrap(), vec![vec![1]]);
 
-        let mut manifest = manifest_for("https://evil.com");
-        manifest
-            .encryption_information
-            .key_access
-            .push(KeyAccess::new(KAS.to_string()));
+        // Every object of the share untrusted: refused before any request.
+        let manifest = with_key_access(&[("https://evil.com", None)]);
         assert!(matches!(
-            trusted_rewrap_endpoint(&manifest, &allow(&[KAS])),
+            plan(&manifest, &[KAS]),
             Err(KasTrustError::UntrustedKas { .. })
         ));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn each_split_needs_a_trusted_kas() {
+        let other = "https://kas-b.example.com";
+        let manifest =
+            with_key_access(&[(KAS, Some("s1")), (other, Some("s2")), (KAS, Some("s2"))]);
+        assert_eq!(
+            plan(&manifest, &[KAS, other]).unwrap(),
+            vec![vec![0], vec![1, 2]]
+        );
+        assert_eq!(plan(&manifest, &[KAS]).unwrap(), vec![vec![0], vec![2]]);
+        // Split s1 is held only by KAS, which is not trusted here.
+        assert_eq!(
+            plan(&manifest, &[other]),
+            Err(KasTrustError::UntrustedKas {
+                origin: KAS.to_string()
+            })
+        );
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

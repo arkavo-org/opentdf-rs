@@ -20,9 +20,10 @@ pub mod tdf_cbor;
 // Re-export commonly used types
 pub use gguf::{GGUF_TDF_PROFILE_V1, GgufIndex, GgufSegment, GgufSegmentKind, GgufTensor};
 pub use kas::{
-    KasError, KasPolicyBinding, KeyAccessObject, KeyAccessObjectWrapper, KeyAccessRewrapResult,
+    CONNECT_PUBLIC_KEY_PROCEDURE, CONNECT_REWRAP_PROCEDURE, ConnectError, KasError,
+    KasPolicyBinding, KeyAccessObject, KeyAccessObjectWrapper, KeyAccessRewrapResult,
     Policy as KasPolicy, PolicyRequest, PolicyRewrapResult, RewrapResponse, SignedRewrapRequest,
-    UnsignedRewrapRequest, algorithm,
+    UnsignedRewrapRequest, algorithm, parse_connect_error,
 };
 
 pub use manifest::{

@@ -171,7 +171,7 @@ This is a Cargo workspace with the following crates:
 ### Common Issues
 
 - **UUID in WASM**: Protocol crate needs `uuid` with "js" feature for wasm32 targets
-- **KAS endpoint paths**: Client appends `/kas/v2/rewrap` to base URL, don't duplicate `/kas`
+- **KAS endpoint paths**: KAS calls use Connect at the root of the KAS origin (`/kas.AccessService/PublicKey`, `/kas.AccessService/Rewrap`; constants in `opentdf_protocol::kas`). The native client appends them to the base URL it is configured with; the WASM client, like the Go SDK, drops the TDF's KAS URL path. The REST paths `/kas/v2/*` are legacy
 - **Policy UUIDs**: Must be exactly 36 characters (standard UUID format)
 - **Serde field names**: Use `#[serde(rename = "camelCase")]` for JSON API compatibility
 - **Test assertions**: Error messages may change, test error types not exact strings

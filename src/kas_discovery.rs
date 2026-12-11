@@ -7,6 +7,7 @@
 #![cfg(feature = "kas-client")]
 
 use opentdf_protocol::KasError;
+use opentdf_protocol::kas::{CONNECT_PUBLIC_KEY_PROCEDURE, CONNECT_REWRAP_PROCEDURE};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,8 +67,8 @@ impl OpentdfConfiguration {
                 algorithms: vec![],
                 public_key_url: None,
                 rewrap_url: None,
-                connect_public_key_url: Some(format!("{}/kas.AccessService/PublicKey", base)),
-                connect_rewrap_url: Some(format!("{}/kas.AccessService/Rewrap", base)),
+                connect_public_key_url: Some(format!("{base}{CONNECT_PUBLIC_KEY_PROCEDURE}")),
+                connect_rewrap_url: Some(format!("{base}{CONNECT_REWRAP_PROCEDURE}")),
             }),
             idp: None,
             platform_issuer: None,
@@ -222,33 +223,8 @@ fn is_blocked_ip(ip: &std::net::IpAddr) -> bool {
     }
 }
 
-/// Error envelope returned by Connect unary-JSON RPCs on non-2xx responses.
-///
-/// Codes are defined by the Connect protocol spec
-/// (canceled, unknown, invalid_argument, deadline_exceeded, not_found,
-/// already_exists, permission_denied, resource_exhausted, failed_precondition,
-/// aborted, out_of_range, unimplemented, internal, unavailable, data_loss,
-/// unauthenticated).
-#[derive(Debug, Clone, Deserialize)]
-pub struct ConnectError {
-    pub code: String,
-    pub message: String,
-}
-
-/// Attempt to parse a Connect error envelope from a response body.
-/// Returns `None` for empty bodies, non-JSON bodies, or JSON that doesn't
-/// match the Connect error shape.
-pub fn parse_connect_error(body: &str) -> Option<ConnectError> {
-    if body.is_empty() {
-        return None;
-    }
-    let parsed: ConnectError = serde_json::from_str(body).ok()?;
-    // Reject objects that happen to deserialize but lack meaningful content
-    if parsed.code.is_empty() {
-        return None;
-    }
-    Some(parsed)
-}
+// The Connect error envelope is shared with the WASM client.
+pub use opentdf_protocol::kas::{ConnectError, parse_connect_error};
 
 /// Fetch the platform's `/.well-known/opentdf-configuration` document.
 ///

@@ -832,6 +832,7 @@ impl KasClient {
                         kid: kao.kid.clone(),
                         header: None, // Not used for standard TDF
                         ephemeral_public_key: kao.ephemeral_public_key.clone(),
+                        sid: kao.sid.clone(),
                     },
                 })
             })
@@ -884,6 +885,7 @@ impl KasClient {
                 kid: None,
                 header: Some(header_b64),   // NanoTDF header bytes (base64)
                 ephemeral_public_key: None, // Not used for NanoTDF rewrap
+                sid: None,
             },
         };
 
