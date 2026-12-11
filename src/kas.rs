@@ -507,7 +507,13 @@ impl KasClient {
         if !status.is_success() {
             let error_body = response.text().await.unwrap_or_default();
             let detail = crate::kas_discovery::parse_connect_error(&error_body)
-                .map(|e| format!("{}: {}", e.code, e.message))
+                .map(|e| {
+                    if e.message.is_empty() {
+                        e.code
+                    } else {
+                        format!("{}: {}", e.code, e.message)
+                    }
+                })
                 .unwrap_or_else(|| {
                     if error_body.is_empty() {
                         format!("HTTP {}", status)

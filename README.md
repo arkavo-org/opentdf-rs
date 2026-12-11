@@ -162,11 +162,13 @@ let policy = Policy {
 
 A TDF policy for an OpenTDF platform KAS lists attribute value FQNs, as the
 OpenTDF specification defines it: `{"attribute": "<value FQN>"}` entries in
-`body.dataAttributes`. `PolicyBuilder::attribute_fqn` writes these, and every
-encrypt builder checks the policy with `StandardPolicyValidator` before
-writing it. That validator also applies the platform KAS's rules (strict JSON,
-a hyphenated `uuid`), so a policy the KAS would refuse fails at encrypt time
-instead of at decrypt time.
+`body.dataAttributes`. `PolicyBuilder::attribute_fqn` writes these, and the
+TDF encrypt builders (`Tdf`, `TdfJson`, `TdfJsonRpc`, `TdfCbor`) check the
+policy with `StandardPolicyValidator` before writing it. The validator checks
+that shape and the decoding rules of the Arkavo platform KAS (strict JSON, a
+hyphenated `uuid`), so a policy that KAS cannot decode fails at encrypt time
+instead of at decrypt time. It does not predict the KAS's access decision.
+NanoTDF builders take policy bytes and do not check them.
 
 ```rust
 use opentdf::{PolicyBuilder, Tdf};

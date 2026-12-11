@@ -642,6 +642,11 @@ mod tests {
         assert_eq!(kaos[0].key_access_object.url, "https://kas-b.example.com");
         let json = serde_json::to_value(&kaos[0].key_access_object).unwrap();
         assert_eq!(json["sid"], "s2");
+        // The binding is sent as the manifest holds it, with its algorithm
+        let binding = &manifest.encryption_information.key_access[1].policy_binding;
+        assert_eq!(json["policyBinding"]["hash"], binding.hash.as_str());
+        assert_eq!(json["policyBinding"]["algorithm"], binding.alg.as_str());
+        assert_eq!(json["type"], "wrapped");
         assert!(build_rewrap_request(&manifest, 2, "PEM").is_err());
     }
 }
