@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `AccessPdp::check`: when a `Hierarchy` rule fails, the `Deny` failures now list only the resource values the entity lacks the action on, as the OpenTDF platform does. They listed every resource value of the definition, including values the entity holds. Decisions are unchanged: the highest resource value always lacks the action when the rule fails, so the list is never empty.
+- `AccessPdp` docs: `new` lists the validation rules it enforces. `check` states that it never returns `PdpError::UnspecifiedRule`, that failure order is unspecified, and that matching is ASCII case-insensitive.
+
+### Added
+
+- A Lean 4 model of the Access PDP (`proofs/pdp/`, not included in the published crate) with proved security properties, and `tests/pdp_lean_oracle.rs`, a differential test of `AccessPdp` against the model. CI runs both in the `lean` workflow.
+
 ## [0.26.0] — 2026-12-05
 
 ### Added
