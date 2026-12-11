@@ -1,0 +1,8 @@
+name = "pdp"
+version = "0.1.0"
+defaultTargets = ["Pdp"]
+
+# No dependencies: core Lean only (no Mathlib, no Batteries).
+
+[[lean_lib]]
+name = "Pdp"

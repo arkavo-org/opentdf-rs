@@ -44,3 +44,6 @@ Cargo.lock
 xtest_*/
 kas_public_*.pem
 fresh_token.txt
+
+# Lean build output
+proofs/**/.lake/
