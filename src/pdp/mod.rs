@@ -16,6 +16,12 @@
 //! [`AttributeRule::AllOf`], [`AttributeRule::AnyOf`], or
 //! [`AttributeRule::Hierarchy`].
 //!
+//! # WebAssembly
+//!
+//! The PDP has no I/O and builds for `wasm32-unknown-unknown` and
+//! `wasm32-wasip1` with `default-features = false`, for browser and
+//! edge-worker PEPs.
+//!
 //! # Example
 //!
 //! ```

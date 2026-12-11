@@ -56,6 +56,13 @@ curve25519-dalek = { version = "5.1", default-features = false, optional = true 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 time = { version = "0.3", features = ["wasm-bindgen"] }
 
+# wasm32-unknown-unknown has no OS randomness: choose getrandom's Web Crypto
+# backend for both versions in the tree (0.2 via rand_core/aes-gcm, 0.4 via the
+# 0.14 curve crates), so `opentdf` (including `pdp`) builds there on its own
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
 [dev-dependencies]
 tempfile = "3.14"
 mockito = "1.6"
