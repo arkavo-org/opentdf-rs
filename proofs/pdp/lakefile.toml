@@ -1,8 +1,13 @@
 name = "pdp"
 version = "0.1.0"
-defaultTargets = ["Pdp"]
+defaultTargets = ["Pdp", "pdp-oracle"]
 
 # No dependencies: core Lean only (no Mathlib, no Batteries).
 
 [[lean_lib]]
 name = "Pdp"
+
+# Differential-testing oracle: runs Pdp.validate and Pdp.check on JSON cases.
+[[lean_exe]]
+name = "pdp-oracle"
+root = "Oracle"
