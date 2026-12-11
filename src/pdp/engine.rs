@@ -20,6 +20,66 @@ use super::validators::validate_attribute;
 /// grant set into per-FQN action lists).
 pub type Entitlements = HashMap<String, Vec<String>>;
 
+/// [`Entitlements`] normalized the way [`AccessPdp::check`] reads them: keys
+/// ASCII-lowercased, and the actions of keys that differ only in ASCII case
+/// merged.
+///
+/// `check` builds one of these on every call. A PEP that evaluates several
+/// requests for the same caller can build it once and call
+/// [`AccessPdp::check_normalized`] instead; the decision is the same.
+///
+/// ```
+/// use std::collections::HashMap;
+/// use opentdf::pdp::NormalizedEntitlements;
+///
+/// let mut raw = HashMap::new();
+/// raw.insert("https://ACME.com/attr/c/value/A".to_string(), vec!["read".to_string()]);
+/// raw.insert("https://acme.com/attr/c/value/a".to_string(), vec!["write".to_string()]);
+/// let normalized = NormalizedEntitlements::from(&raw);
+/// assert_eq!(normalized.len(), 1);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct NormalizedEntitlements(HashMap<String, Vec<String>>);
+
+impl NormalizedEntitlements {
+    fn insert(&mut self, key: &str, actions: impl IntoIterator<Item = String>) {
+        self.0
+            .entry(key.to_ascii_lowercase())
+            .or_default()
+            .extend(actions);
+    }
+
+    /// Number of distinct value FQNs after normalization.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether no value FQN carries any entitlement entry.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&Entitlements> for NormalizedEntitlements {
+    fn from(entitlements: &Entitlements) -> Self {
+        let mut normalized = Self(HashMap::with_capacity(entitlements.len()));
+        for (k, v) in entitlements {
+            normalized.insert(k, v.iter().cloned());
+        }
+        normalized
+    }
+}
+
+impl From<Entitlements> for NormalizedEntitlements {
+    fn from(entitlements: Entitlements) -> Self {
+        let mut normalized = Self(HashMap::with_capacity(entitlements.len()));
+        for (k, v) in entitlements {
+            normalized.insert(&k, v);
+        }
+        normalized
+    }
+}
+
 /// Errors returned while building a PDP or evaluating a request.
 #[derive(Debug, Error)]
 pub enum PdpError {
@@ -133,9 +193,27 @@ impl AccessPdp {
     /// ([`PdpError::InvalidResource`]). [`new`](Self::new) rejects
     /// `Unspecified` rules, so `check` never returns
     /// [`PdpError::UnspecifiedRule`].
+    ///
+    /// To evaluate several requests against the same entitlements, normalize
+    /// them once and call [`check_normalized`](Self::check_normalized).
     pub fn check(
         &self,
         entitlements: &Entitlements,
+        action: &Action,
+        resource_attribute_value_fqns: &[String],
+    ) -> Result<AccessDecision, PdpError> {
+        self.check_normalized(
+            &NormalizedEntitlements::from(entitlements),
+            action,
+            resource_attribute_value_fqns,
+        )
+    }
+
+    /// [`check`](Self::check) with entitlements the caller normalized once.
+    /// Same decision, failures and errors as `check` on the original map.
+    pub fn check_normalized(
+        &self,
+        entitlements: &NormalizedEntitlements,
         action: &Action,
         resource_attribute_value_fqns: &[String],
     ) -> Result<AccessDecision, PdpError> {
@@ -148,16 +226,7 @@ impl AccessPdp {
             ));
         }
 
-        // Normalize entitlements to lowercase keys once, merging actions for
-        // keys that differ only in ASCII case so iteration order cannot drop actions.
-        let mut normalized_entitlements: HashMap<String, Vec<String>> =
-            HashMap::with_capacity(entitlements.len());
-        for (k, v) in entitlements {
-            normalized_entitlements
-                .entry(k.to_ascii_lowercase())
-                .or_default()
-                .extend(v.iter().cloned());
-        }
+        let normalized_entitlements = &entitlements.0;
 
         // Normalize resource FQNs and partition into known / unknown.
         let mut value_fqns: Vec<String> = Vec::with_capacity(resource_attribute_value_fqns.len());
@@ -201,10 +270,10 @@ impl AccessPdp {
                 .get(&def_fqn)
                 .expect("populated alongside parent_def_by_value_fqn");
             let failures = match definition.rule {
-                AttributeRule::AllOf => all_of_rule(&normalized_entitlements, action, &fqns),
-                AttributeRule::AnyOf => any_of_rule(&normalized_entitlements, action, &fqns),
+                AttributeRule::AllOf => all_of_rule(normalized_entitlements, action, &fqns),
+                AttributeRule::AnyOf => any_of_rule(normalized_entitlements, action, &fqns),
                 AttributeRule::Hierarchy => {
-                    hierarchy_rule(&normalized_entitlements, action, &fqns, definition)
+                    hierarchy_rule(normalized_entitlements, action, &fqns, definition)
                 }
                 AttributeRule::Unspecified => {
                     return Err(PdpError::UnspecifiedRule(def_fqn));

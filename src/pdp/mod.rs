@@ -16,6 +16,14 @@
 //! [`AttributeRule::AllOf`], [`AttributeRule::AnyOf`], or
 //! [`AttributeRule::Hierarchy`].
 //!
+//! # WebAssembly
+//!
+//! The PDP has no I/O and builds for `wasm32-unknown-unknown` and
+//! `wasm32-wasip1` with `default-features = false`, for browser and
+//! edge-worker PEPs. The `opentdf-wasm` package exposes it to JavaScript as
+//! the `AccessPdp` class, built from platform protojson
+//! ([`from_proto`]).
+//!
 //! # Example
 //!
 //! ```
@@ -60,6 +68,7 @@
 //! ```
 
 mod engine;
+pub mod from_proto;
 mod identifier;
 mod types;
 mod validators;
@@ -67,7 +76,7 @@ mod validators;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{AccessPdp, Entitlements, PdpError, PdpOptions};
+pub use engine::{AccessPdp, Entitlements, NormalizedEntitlements, PdpError, PdpOptions};
 pub use identifier::{
     FullyQualifiedAttribute, FullyQualifiedRegisteredResourceValue, IdentifierError,
 };

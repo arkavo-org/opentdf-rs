@@ -6,6 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 When starting a new conversation or initializing, please read these files:
 - `README.md` - Project overview and basic usage
 - `CLAUDE.md` - Coding guidelines (this file)
+- `docs/REQUIREMENTS.md` - Technical and functional requirements
 
 ## Build/Test Commands
 
@@ -57,14 +58,17 @@ This is a Cargo workspace with the following crates:
 - **`src/manifest.rs`**: TDF manifest structure and serialization
   - `TdfManifest`: JSON manifest containing encryption metadata and policy
 - **`src/pdp/`**: Local Access PDP: evaluates ALL_OF / ANY_OF / HIERARCHY attribute rules against entitlements from the access token
-  - `AccessPdp::new` validates and indexes attribute definitions; `AccessPdp::check` returns `Allow` or `Deny` with failures
+  - `AccessPdp::new` validates and indexes attribute definitions; `AccessPdp::check` returns `Allow` or `Deny` with failures; `check_normalized` reuses `NormalizedEntitlements`
+  - `from_proto.rs`: reads attribute definitions from the platform's protojson
   - Specified and proved in Lean (`proofs/pdp/`); see "Access PDP verification"
 - **`src/policy.rs`**: Attribute-Based Access Control (ABAC) policy system
   - `AttributeIdentifier`: Namespace-qualified attribute names
   - `AttributeValue`: Type-safe attribute values (string, number, boolean, datetime, arrays)
   - `Operator`: Rich comparison operators (equals, contains, in, minimumOf, etc.)
-  - `AttributePolicy`: Logical policy expressions with AND/OR/NOT
-  - `Policy`: Complete policy with time constraints and dissemination
+  - `AttributePolicy`: a standard `DataAttribute` entry (`{"attribute": "<value FQN>"}`), or this crate's operator and logical (AND/OR/NOT) conditions
+  - `Policy`: Complete policy with time constraints, dissemination and preserved top-level `extensions`
+- **`src/policy_validation.rs`**: `PolicyValidator`, checked by the TDF encrypt builders before a policy is written
+  - `StandardPolicyValidator` (default): the standard OpenTDF shape plus the Arkavo platform KAS's strict-JSON and uuid rules; `PermissivePolicyValidator`: any JSON object
 
 ### Protocol Crate (`crates/protocol`)
 - Pure data structures, no I/O operations
@@ -170,7 +174,7 @@ This is a Cargo workspace with the following crates:
 ### Common Issues
 
 - **UUID in WASM**: Protocol crate needs `uuid` with "js" feature for wasm32 targets
-- **KAS endpoint paths**: Client appends `/kas/v2/rewrap` to base URL, don't duplicate `/kas`
-- **Policy UUIDs**: Must be exactly 36 characters (standard UUID format)
+- **KAS endpoint paths**: KAS calls use Connect at the root of the KAS origin (`/kas.AccessService/PublicKey`, `/kas.AccessService/Rewrap`; constants in `opentdf_protocol::kas`). The native client appends them to the base URL it is configured with; the WASM client, like the Go SDK, drops the TDF's KAS URL path. The REST paths `/kas/v2/*` are legacy
+- **Policy UUIDs**: The default validator requires the hyphenated 8-4-4-4-12 form, as the platform KAS does; tests should use `Uuid::new_v4()` or a real UUID literal
 - **Serde field names**: Use `#[serde(rename = "camelCase")]` for JSON API compatibility
 - **Test assertions**: Error messages may change, test error types not exact strings

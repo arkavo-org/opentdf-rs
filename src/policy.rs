@@ -371,10 +371,132 @@ pub enum LogicalOperator {
     NOT { condition: Box<AttributePolicy> },
 }
 
+/// A standard OpenTDF Attribute Object: `{"attribute": "<value FQN>"}`.
+///
+/// This is the entry the OpenTDF specification, the platform KAS and the Go
+/// SDK use in `body.dataAttributes`, and what
+/// [`PolicyBuilder::attribute_fqn`] writes. Other members of the entry, such
+/// as the Go SDK's `displayName`, `isDefault`, `pubKey` and `kasURL`, are kept
+/// as they were read, so a parsed policy writes back with them.
+///
+/// For local evaluation ([`Policy::evaluate`], [`Policy::find_attribute`]) the
+/// entry means what `attribute_fqn` used to build: the attribute named by the
+/// FQN must equal its value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DataAttributeWire", into = "DataAttributeWire")]
+pub struct DataAttribute {
+    attribute: String,
+    other: serde_json::Map<String, serde_json::Value>,
+    /// `attribute` as an equality condition, when it parses as a value FQN.
+    condition: Option<AttributeCondition>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DataAttributeWire {
+    attribute: String,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl TryFrom<DataAttributeWire> for DataAttribute {
+    type Error = String;
+
+    /// Refuses an entry that also carries condition members such as
+    /// `operator`: read as a data attribute it would mean equality, whatever
+    /// the operator said.
+    fn try_from(wire: DataAttributeWire) -> Result<Self, String> {
+        if let Some(member) = crate::policy_validation::CONDITION_MEMBERS
+            .iter()
+            .find(|m| wire.other.contains_key(**m))
+        {
+            return Err(format!(
+                "a data attribute naming {:?} must not carry the condition member {member:?}",
+                wire.attribute
+            ));
+        }
+        Ok(Self {
+            condition: value_fqn_condition(&wire.attribute),
+            attribute: wire.attribute,
+            other: wire.other,
+        })
+    }
+}
+
+impl From<DataAttribute> for DataAttributeWire {
+    fn from(entry: DataAttribute) -> Self {
+        Self {
+            attribute: entry.attribute,
+            other: entry.other,
+        }
+    }
+}
+
+/// The equality condition a value FQN stands for, if it is one.
+fn value_fqn_condition(fqn: &str) -> Option<AttributeCondition> {
+    let parsed = crate::fqn::AttributeFqn::parse(fqn).ok()?;
+    let value = parsed.get_value()?.to_string();
+    Some(AttributeCondition {
+        attribute: parsed.to_identifier(),
+        operator: Operator::Equals,
+        value: Some(AttributeValue::String(value)),
+    })
+}
+
+impl DataAttribute {
+    /// An entry for the attribute value FQN `fqn`
+    /// (`https://<namespace>/attr/<name>/value/<value>`), kept as given.
+    pub fn new(fqn: impl Into<String>) -> Result<Self, PolicyError> {
+        let attribute = fqn.into();
+        crate::fqn::AttributeFqn::parse(&attribute)?;
+        let condition =
+            value_fqn_condition(&attribute).ok_or_else(|| PolicyError::InvalidAttribute {
+                fqn: attribute.clone(),
+                reason: "a data attribute must name an attribute value (/value/<value>)"
+                    .to_string(),
+            })?;
+        Ok(Self {
+            attribute,
+            other: serde_json::Map::new(),
+            condition: Some(condition),
+        })
+    }
+
+    /// The attribute value FQN, as written in the policy.
+    pub fn fqn(&self) -> &str {
+        &self.attribute
+    }
+
+    /// The entry's other members (`displayName`, `kasURL`, ...), as read.
+    pub fn other_members(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.other
+    }
+
+    /// The equality condition the FQN stands for, or `None` if `attribute`
+    /// is not a value FQN (possible only in a policy read from elsewhere).
+    pub fn condition(&self) -> Option<&AttributeCondition> {
+        self.condition.as_ref()
+    }
+
+    fn require_condition(&self) -> Result<&AttributeCondition, PolicyError> {
+        self.condition
+            .as_ref()
+            .ok_or_else(|| PolicyError::InvalidAttribute {
+                fqn: self.attribute.clone(),
+                reason: "not an attribute value FQN".to_string(),
+            })
+    }
+}
+
 /// A policy that can be evaluated against a set of attributes
+///
+/// [`DataAttribute`] is the standard OpenTDF entry. `Condition` and `Logical`
+/// are this crate's extensions: a platform KAS cannot read them, so the
+/// encrypt builders refuse them unless given another
+/// [`PolicyValidator`](crate::PolicyValidator).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AttributePolicy {
+    DataAttribute(DataAttribute),
     Condition(AttributeCondition),
     Logical(LogicalOperator),
 }
@@ -465,6 +587,9 @@ impl AttributePolicy {
         attributes: &HashMap<AttributeIdentifier, AttributeValue>,
     ) -> Result<bool, PolicyError> {
         match self {
+            AttributePolicy::DataAttribute(entry) => {
+                evaluate_condition(entry.require_condition()?, attributes)
+            }
             AttributePolicy::Condition(condition) => evaluate_condition(condition, attributes),
             AttributePolicy::Logical(operator) => match operator {
                 LogicalOperator::AND { conditions } => {
@@ -512,6 +637,10 @@ impl AttributePolicy {
         while let Some(task) = tasks.pop() {
             match task {
                 EvalTask::Evaluate(policy) => match policy {
+                    AttributePolicy::DataAttribute(entry) => {
+                        let result = evaluate_condition(entry.require_condition()?, attributes)?;
+                        results.push(result);
+                    }
                     AttributePolicy::Condition(condition) => {
                         let result = evaluate_condition(condition, attributes)?;
                         results.push(result);
@@ -622,6 +751,10 @@ pub struct Policy {
     )]
     pub valid_to: Option<OffsetDateTime>,
     pub body: PolicyBody,
+    /// Other top-level members, such as deployment-defined policy markers
+    /// (`"arkavo:components"`). Kept as read, and written back.
+    #[serde(flatten)]
+    pub extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Policy body containing attribute requirements and dissemination list
@@ -678,6 +811,7 @@ impl Policy {
             valid_from: None,
             valid_to: None,
             body: PolicyBody { attributes, dissem },
+            extensions: serde_json::Map::new(),
         }
     }
 
@@ -732,7 +866,25 @@ impl Policy {
     /// policy.validate()?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    ///
+    /// This also requires a dissemination list whenever attributes are
+    /// present, which the OpenTDF specification does not; use
+    /// [`Policy::validate_structure`] to check a standard policy.
     pub fn validate(&self) -> Result<(), PolicyError> {
+        self.check(true)
+    }
+
+    /// Validate the policy structure, as [`Policy::validate`] does, without
+    /// requiring a dissemination list when attributes are present
+    ///
+    /// Checks the UUID, the time window, each attribute policy, and that
+    /// dissemination entries are non-empty and distinct. A standard OpenTDF
+    /// policy may have data attributes and an empty `dissem`.
+    pub fn validate_structure(&self) -> Result<(), PolicyError> {
+        self.check(false)
+    }
+
+    fn check(&self, require_dissem: bool) -> Result<(), PolicyError> {
         let mut errors = Vec::new();
 
         // Validate UUID format
@@ -772,7 +924,7 @@ impl Policy {
         }
 
         // Validate dissemination list
-        if self.body.dissem.is_empty() && !self.body.attributes.is_empty() {
+        if require_dissem && self.body.dissem.is_empty() && !self.body.attributes.is_empty() {
             errors.push(ValidationError {
                 field: "dissem".to_string(),
                 error_type: ValidationErrorType::EmptyList,
@@ -925,6 +1077,13 @@ impl Policy {
 
         while let Some(node) = pending.pop() {
             match node {
+                AttributePolicy::DataAttribute(entry) => {
+                    if let Some(condition) = entry.condition()
+                        && condition_matches_fqn(condition, fqn)
+                    {
+                        return Some(condition);
+                    }
+                }
                 AttributePolicy::Condition(condition) => {
                     if condition_matches_fqn(condition, fqn) {
                         return Some(condition);
@@ -993,6 +1152,7 @@ pub struct PolicyBuilder {
     valid_to: Option<OffsetDateTime>,
     attributes: Vec<AttributePolicy>,
     dissem: Vec<String>,
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 impl PolicyBuilder {
@@ -1024,23 +1184,26 @@ impl PolicyBuilder {
 
     /// Add an attribute from an FQN string (convenience method)
     ///
-    /// Creates an equality condition for the attribute value specified in the FQN.
-    /// For example: "https://example.com/attr/classification/value/secret"
-    /// will require classification == "secret"
+    /// An attribute value FQN, such as
+    /// `https://example.com/attr/classification/value/secret`, becomes a
+    /// standard OpenTDF [`DataAttribute`] entry, `{"attribute": "<fqn>"}`,
+    /// which a platform KAS reads. Locally it requires
+    /// `classification == "secret"`.
+    ///
+    /// An FQN without a value (`.../attr/classification`) becomes this crate's
+    /// `Present` condition, which a platform KAS cannot read: the encrypt
+    /// builders refuse it under the default [`PolicyValidator`](crate::PolicyValidator).
     pub fn attribute_fqn(mut self, fqn: impl AsRef<str>) -> Result<Self, PolicyError> {
         use crate::fqn::AttributeFqn;
 
         let parsed = AttributeFqn::parse(fqn.as_ref())?;
         let identifier = parsed.to_identifier();
 
-        if let Some(value) = parsed.get_value() {
-            // Has value - create equality condition
+        if parsed.get_value().is_some() {
             self.attributes
-                .push(AttributePolicy::Condition(AttributeCondition {
-                    attribute: identifier,
-                    operator: Operator::Equals,
-                    value: Some(AttributeValue::String(value.to_string())),
-                }));
+                .push(AttributePolicy::DataAttribute(DataAttribute::new(
+                    fqn.as_ref(),
+                )?));
         } else {
             // No value - just check presence
             self.attributes
@@ -1052,6 +1215,15 @@ impl PolicyBuilder {
         }
 
         Ok(self)
+    }
+
+    /// Add a top-level member beside `uuid` and `body`, such as a
+    /// deployment-defined policy marker. Standard KASes ignore members they
+    /// do not know; the policy binding covers them.
+    #[must_use]
+    pub fn extension(mut self, name: impl Into<String>, value: serde_json::Value) -> Self {
+        self.extensions.insert(name.into(), value);
+        self
     }
 
     /// Add multiple attribute policies
@@ -1128,6 +1300,7 @@ impl PolicyBuilder {
                 attributes: self.attributes,
                 dissem: self.dissem,
             },
+            extensions: self.extensions,
         })
     }
 }
@@ -1171,6 +1344,9 @@ pub fn validate_policy(policy: &AttributePolicy) -> Result<(), PolicyError> {
     let mut stack = vec![policy];
     while let Some(node) = stack.pop() {
         match node {
+            AttributePolicy::DataAttribute(entry) => {
+                validate_condition(entry.require_condition()?)?
+            }
             AttributePolicy::Condition(condition) => validate_condition(condition)?,
             AttributePolicy::Logical(operator) => match operator {
                 LogicalOperator::AND { conditions } | LogicalOperator::OR { conditions } => {
@@ -2542,5 +2718,179 @@ mod attribute_lookup_tests {
         // Empty namespace or name rejected
         assert!(AttributeIdentifier::from_string(":name").is_err());
         assert!(AttributeIdentifier::from_string("ns:").is_err());
+    }
+}
+
+/// Policies as the OpenTDF specification, the platform KAS and the Go SDK
+/// write them (#118).
+#[cfg(test)]
+mod standard_policy_tests {
+    use super::*;
+
+    const GO_POLICY: &str = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{"dataAttributes":[{"attribute":"https://livekas.test/attr/level/value/entitled","displayName":"","isDefault":false,"pubKey":"","kasURL":""}],"dissem":[]}}"#;
+
+    #[test]
+    fn reads_go_written_policies_and_writes_them_back_whole() {
+        let policy = Policy::from_json(GO_POLICY).unwrap();
+        let AttributePolicy::DataAttribute(entry) = &policy.body.attributes[0] else {
+            panic!(
+                "expected a data attribute, got {:?}",
+                policy.body.attributes[0]
+            );
+        };
+        assert_eq!(
+            entry.fqn(),
+            "https://livekas.test/attr/level/value/entitled"
+        );
+        assert_eq!(entry.other_members().len(), 4);
+
+        let again: serde_json::Value = serde_json::from_str(&policy.to_json().unwrap()).unwrap();
+        let original: serde_json::Value = serde_json::from_str(GO_POLICY).unwrap();
+        assert_eq!(
+            again["body"]["dataAttributes"],
+            original["body"]["dataAttributes"]
+        );
+    }
+
+    #[test]
+    fn attribute_fqn_writes_the_spec_entry() {
+        let policy = PolicyBuilder::new()
+            .id("6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90")
+            .attribute_fqn("https://livekas.test/attr/level/value/forbidden")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            policy.to_json().unwrap(),
+            r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{"dataAttributes":[{"attribute":"https://livekas.test/attr/level/value/forbidden"}],"dissem":null}}"#
+        );
+        // The FQN is kept as given; the namespace is not lowercased on the wire
+        let mixed = PolicyBuilder::new()
+            .id_auto()
+            .attribute_fqn("https://LiveKas.test/attr/Level/value/High")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(
+            mixed
+                .to_json()
+                .unwrap()
+                .contains("https://LiveKas.test/attr/Level/value/High")
+        );
+    }
+
+    #[test]
+    fn earlier_object_shaped_policies_still_read() {
+        let old = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{"dataAttributes":[{"attribute":{"namespace":"livekas.test","name":"level"},"operator":"equals","value":"forbidden"},{"type":"AND","conditions":[]}],"dissem":null}}"#;
+        let policy = Policy::from_json(old).unwrap();
+        assert!(matches!(
+            policy.body.attributes[0],
+            AttributePolicy::Condition(_)
+        ));
+        assert!(matches!(
+            policy.body.attributes[1],
+            AttributePolicy::Logical(_)
+        ));
+    }
+
+    #[test]
+    fn data_attributes_evaluate_and_look_up_like_equality_conditions() {
+        let policy = PolicyBuilder::new()
+            .id_auto()
+            .dissem("user@example.com")
+            .attribute_fqn("https://example.com/attr/level/value/secret")
+            .unwrap()
+            .build()
+            .unwrap();
+        let id = AttributeIdentifier::new("example.com", "level");
+        let mut attrs = HashMap::new();
+        attrs.insert(id.clone(), AttributeValue::String("secret".into()));
+        assert!(policy.evaluate(&attrs).unwrap());
+        attrs.insert(id, AttributeValue::String("public".into()));
+        assert!(!policy.evaluate(&attrs).unwrap());
+
+        let fqn =
+            crate::fqn::AttributeFqn::parse("https://example.com/attr/level/value/secret").unwrap();
+        let found = policy.find_attribute(&fqn).expect("found");
+        assert_eq!(found.operator, Operator::Equals);
+    }
+
+    #[test]
+    fn a_non_fqn_data_attribute_reads_but_cannot_be_evaluated() {
+        let odd = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{"dataAttributes":[{"attribute":"level=secret"}],"dissem":null}}"#;
+        let policy = Policy::from_json(odd).unwrap();
+        assert!(policy.evaluate(&HashMap::new()).is_err());
+        assert!(DataAttribute::new("level=secret").is_err());
+        assert!(DataAttribute::new("https://example.com/attr/level").is_err());
+    }
+
+    #[test]
+    fn an_fqn_entry_with_an_operator_is_refused_not_read_as_equality() {
+        for entry in [
+            r#"{"attribute":"https://example.com/attr/level/value/secret","operator":"notEquals","value":"x"}"#,
+            r#"{"attribute":"gov.example:clearance","operator":"minimumOf","value":"secret"}"#,
+            r#"{"attribute":"https://example.com/attr/level/value/secret","type":"NOT"}"#,
+        ] {
+            let json = format!(
+                r#"{{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{{"dataAttributes":[{entry}],"dissem":null}}}}"#
+            );
+            assert!(Policy::from_json(&json).is_err(), "{entry}");
+            assert!(
+                crate::PolicyValidator::validate(&crate::StandardPolicyValidator, &json).is_err(),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_structure_checks_all_but_the_dissem_requirement() {
+        let standard = PolicyBuilder::new()
+            .id_auto()
+            .attribute_fqn("https://example.com/attr/level/value/secret")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(standard.validate().is_err(), "validate requires dissem");
+        standard.validate_structure().unwrap();
+
+        let inverted = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","valid_from":"2030-01-01T00:00:00Z","valid_to":"2020-01-01T00:00:00Z","body":{"dataAttributes":null,"dissem":null}}"#;
+        assert!(
+            Policy::from_json(inverted)
+                .unwrap()
+                .validate_structure()
+                .is_err()
+        );
+
+        let valueless = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{"dataAttributes":[{"attribute":{"namespace":"a","name":"b"},"operator":"equals"}],"dissem":null}}"#;
+        assert!(
+            Policy::from_json(valueless)
+                .unwrap()
+                .validate_structure()
+                .is_err()
+        );
+
+        let duplicate = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{"dataAttributes":null,"dissem":["a@e.com","a@e.com"]}}"#;
+        assert!(
+            Policy::from_json(duplicate)
+                .unwrap()
+                .validate_structure()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn extension_members_are_kept() {
+        let marked = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","arkavo:components":[{"id":"video"}],"body":{"dataAttributes":null,"dissem":null}}"#;
+        let policy = Policy::from_json(marked).unwrap();
+        assert_eq!(
+            policy.extensions["arkavo:components"],
+            serde_json::json!([{"id": "video"}])
+        );
+        assert!(
+            policy
+                .to_json()
+                .unwrap()
+                .contains(r#""arkavo:components":[{"id":"video"}]"#)
+        );
     }
 }

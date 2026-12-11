@@ -708,6 +708,65 @@ fn check_merges_actions_for_case_colliding_entitlement_keys() {
 }
 
 #[test]
+fn check_normalized_reuses_merged_entitlements() {
+    let attr = Attribute {
+        fqn: "https://example.com/attr/tag".into(),
+        rule: AttributeRule::AllOf,
+        values: vec![
+            Value {
+                fqn: "https://example.com/attr/tag/value/a".into(),
+                value: "a".into(),
+                ..Default::default()
+            },
+            Value {
+                fqn: "https://example.com/attr/tag/value/b".into(),
+                value: "b".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let pdp = AccessPdp::new(vec![attr], PdpOptions::default()).unwrap();
+    let e = ents(&[
+        ("https://example.com/attr/tag/value/a", &["read"]),
+        ("https://EXAMPLE.COM/attr/TAG/value/A", &["write"]),
+        ("https://example.com/attr/tag/value/b", &["write"]),
+    ]);
+    let normalized = NormalizedEntitlements::from(&e);
+    assert_eq!(normalized.len(), 2);
+    let both = [
+        "https://example.com/attr/tag/value/a".to_string(),
+        "https://example.com/attr/tag/value/B".to_string(),
+    ];
+    let write_action = Action::new("WRITE");
+    // Same normalized set, several requests: each matches check() on the raw map
+    for (action, resources) in [
+        (read(), &both[..1]),
+        (read(), &both[..]),
+        (write_action.clone(), &both[..]),
+    ] {
+        assert_eq!(
+            pdp.check_normalized(&normalized, &action, resources)
+                .unwrap(),
+            pdp.check(&e, &action, resources).unwrap()
+        );
+    }
+    assert_eq!(
+        pdp.check_normalized(&normalized, &write_action, &both)
+            .unwrap(),
+        AccessDecision::Allow
+    );
+    assert!(matches!(
+        pdp.check_normalized(&normalized, &Action::new(""), &both),
+        Err(PdpError::InvalidAction(_))
+    ));
+    assert!(matches!(
+        pdp.check_normalized(&NormalizedEntitlements::from(e), &read(), &[]),
+        Err(PdpError::InvalidResource(_))
+    ));
+}
+
+#[test]
 fn registered_resource_value_parse_handles_resm_correctly() {
     use crate::pdp::identifier::FullyQualifiedRegisteredResourceValue;
 

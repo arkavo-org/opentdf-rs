@@ -166,6 +166,47 @@ pub struct KeyAccessObject {
     /// Ephemeral public key for EC-wrapped keys (PEM format)
     #[serde(rename = "ephemeralPublicKey", skip_serializing_if = "Option::is_none")]
     pub ephemeral_public_key: Option<String>,
+    /// Split id of the key share this object wraps (`KeyAccess.split_id`,
+    /// JSON `sid`), forwarded as the Go SDK does
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+}
+
+/// Connect procedure path of the KAS public key RPC, served at the root of
+/// the KAS origin
+pub const CONNECT_PUBLIC_KEY_PROCEDURE: &str = "/kas.AccessService/PublicKey";
+
+/// Connect procedure path of the KAS rewrap RPC, served at the root of the
+/// KAS origin
+pub const CONNECT_REWRAP_PROCEDURE: &str = "/kas.AccessService/Rewrap";
+
+/// Error envelope returned by Connect unary-JSON RPCs on non-2xx responses.
+///
+/// Codes are defined by the Connect protocol spec
+/// (canceled, unknown, invalid_argument, deadline_exceeded, not_found,
+/// already_exists, permission_denied, resource_exhausted, failed_precondition,
+/// aborted, out_of_range, unimplemented, internal, unavailable, data_loss,
+/// unauthenticated).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConnectError {
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Attempt to parse a Connect error envelope from a response body.
+/// Returns `None` for empty bodies, non-JSON bodies, or JSON that doesn't
+/// match the Connect error shape.
+pub fn parse_connect_error(body: &str) -> Option<ConnectError> {
+    if body.is_empty() {
+        return None;
+    }
+    let parsed: ConnectError = serde_json::from_str(body).ok()?;
+    // Reject objects that happen to deserialize but lack meaningful content
+    if parsed.code.is_empty() {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// Algorithm types for KAS rewrap requests
@@ -326,6 +367,7 @@ impl From<&KeyAccess> for KeyAccessObject {
             kid: ka.kid.clone(),
             header: None,
             ephemeral_public_key: ka.ephemeral_public_key.clone(),
+            sid: ka.sid.clone(),
         }
     }
 }
@@ -342,6 +384,7 @@ impl From<KeyAccess> for KeyAccessObject {
             kid: ka.kid,
             header: None,
             ephemeral_public_key: ka.ephemeral_public_key,
+            sid: ka.sid,
         }
     }
 }
@@ -352,8 +395,7 @@ impl From<&KeyAccessObject> for KeyAccess {
             access_type: kao.key_type.clone(),
             url: kao.url.clone(),
             kid: kao.kid.clone(),
-            // KeyAccessObject (KAS rewrap wire type) carries no split id.
-            sid: None,
+            sid: kao.sid.clone(),
             protocol: kao.protocol.clone(),
             wrapped_key: kao.wrapped_key.clone(),
             policy_binding: kao.policy_binding.clone().into(),
@@ -370,8 +412,7 @@ impl From<KeyAccessObject> for KeyAccess {
             access_type: kao.key_type,
             url: kao.url,
             kid: kao.kid,
-            // KeyAccessObject (KAS rewrap wire type) carries no split id.
-            sid: None,
+            sid: kao.sid,
             protocol: kao.protocol,
             wrapped_key: kao.wrapped_key,
             policy_binding: kao.policy_binding.into(),

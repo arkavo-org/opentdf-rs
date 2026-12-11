@@ -349,6 +349,7 @@ fn test_complex_abac_policy() -> Result<(), Box<dyn std::error::Error>> {
             )],
             dissem: vec!["user@example.com".to_string()],
         },
+        extensions: Default::default(),
     };
 
     // Create valid attributes

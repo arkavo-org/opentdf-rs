@@ -27,9 +27,12 @@ pub use crate::archive::{
 pub use crate::error::OpenTdfError;
 pub use crate::fqn::{AttributeFqn, FqnValidationRules, NamespaceRegistry};
 pub use crate::policy::{
-    AttributeCondition, AttributeIdentifier, AttributePolicy, AttributeValue, FqnError,
-    FqnErrorKind, LogicalOperator, Operator, Policy, PolicyBuilder, PolicyError, ValidationError,
-    ValidationErrorType,
+    AttributeCondition, AttributeIdentifier, AttributePolicy, AttributeValue, DataAttribute,
+    FqnError, FqnErrorKind, LogicalOperator, Operator, Policy, PolicyBuilder, PolicyError,
+    ValidationError, ValidationErrorType,
+};
+pub use crate::policy_validation::{
+    PermissivePolicyValidator, PolicyValidator, StandardPolicyValidator,
 };
 pub use crate::tdf::{Tdf, TdfEncryptBuilder, TdfEncryptFileBuilder};
 

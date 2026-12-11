@@ -27,7 +27,7 @@ pub(crate) const REWRAP_HTM: &str = "POST";
 /// DPoP `htu` for a rewrap. The platform compares `htu` with the Connect
 /// procedure rather than the request URL, so the proof stays valid behind a
 /// reverse proxy that rewrites scheme and host.
-pub(crate) const CONNECT_REWRAP_PROCEDURE: &str = "/kas.AccessService/Rewrap";
+pub(crate) use opentdf_protocol::kas::CONNECT_REWRAP_PROCEDURE;
 
 /// The caller's own signing key, the key its access token names in `cnf`.
 ///
@@ -509,6 +509,7 @@ mod tests {
                         kid: None,
                         header: None,
                         ephemeral_public_key: None,
+                        sid: None,
                     },
                 }],
             }],

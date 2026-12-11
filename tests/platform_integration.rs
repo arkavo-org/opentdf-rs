@@ -38,22 +38,17 @@ async fn get_access_token() -> Result<String, Box<dyn Error>> {
     Ok(token_data.access_token)
 }
 
-/// Helper to get KAS public key from platform
+/// Helper to get the KAS RSA public key from the platform over Connect
 async fn get_kas_public_key() -> Result<String, Box<dyn Error>> {
-    let client = opentdf::tls::http_client().unwrap();
-    let response = client
-        .get(format!("{}/kas/v2/kas_public_key", PLATFORM_ENDPOINT))
-        .send()
-        .await?;
+    use opentdf::kas_discovery::{KasEndpoints, fetch_well_known};
+    use opentdf::kas_key::{build_kas_key_http_client, fetch_kas_public_key_connect};
 
-    #[derive(serde::Deserialize)]
-    struct KasKeyResponse {
-        #[serde(rename = "publicKey")]
-        public_key: String,
-    }
-
-    let key_data: KasKeyResponse = response.json().await?;
-    Ok(key_data.public_key)
+    let discovery = opentdf::tls::http_client().unwrap();
+    let cfg = fetch_well_known(PLATFORM_ENDPOINT, &discovery).await?;
+    let endpoints = KasEndpoints::from_config(&cfg)?;
+    let http = build_kas_key_http_client()?;
+    let key = fetch_kas_public_key_connect(&endpoints.public_key_url, &http).await?;
+    Ok(key.public_key)
 }
 
 #[tokio::test]

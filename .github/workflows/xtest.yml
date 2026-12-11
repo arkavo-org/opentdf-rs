@@ -191,6 +191,33 @@ jobs:
         id: load-extra-keys
         run: echo "EXTRA_KEYS=$(jq -c <otdftests/xtest/extra-keys.json)" >> "${GITHUB_OUTPUT}"
 
+      # The platform startup pulls keycloak/keycloak:25.0 (keytool in
+      # init-temp-keys.sh, and the Keycloak server in the docker-compose.yaml
+      # that pqc-enabled downloads from opentdf/platform's pqc-enabled tag) and
+      # postgres:15-alpine from Docker Hub, whose token service has failed
+      # GitHub runners (HTTP 504 and 500). Pull the same images from their other
+      # official registries and give them the Docker Hub names, so docker run
+      # and docker compose (pull policy "missing") use the local copies. Best
+      # effort: an image not pulled here comes from Docker Hub as before.
+      # Update the list when the startup action's images change.
+      - name: Pre-pull platform images from registries other than Docker Hub
+        run: |
+          set -uo pipefail
+          prepull() {
+            local source="$1" target="$2" attempt
+            for attempt in 1 2 3; do
+              if docker pull --quiet "$source"; then
+                docker tag "$source" "$target"
+                echo "pre-pulled $target from $source"
+                return 0
+              fi
+              sleep $((attempt * 5))
+            done
+            echo "::warning::could not pre-pull $source; $target will come from Docker Hub"
+          }
+          prepull quay.io/keycloak/keycloak:25.0 keycloak/keycloak:25.0
+          prepull public.ecr.aws/docker/library/postgres:15-alpine postgres:15-alpine
+
       - name: Start platform
         id: run-platform
         uses: opentdf/platform/test/start-up-with-containers@11af44a5d4826ed281bf2e0e4e31d6ff6154b393

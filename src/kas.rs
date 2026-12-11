@@ -507,7 +507,13 @@ impl KasClient {
         if !status.is_success() {
             let error_body = response.text().await.unwrap_or_default();
             let detail = crate::kas_discovery::parse_connect_error(&error_body)
-                .map(|e| format!("{}: {}", e.code, e.message))
+                .map(|e| {
+                    if e.message.is_empty() {
+                        e.code
+                    } else {
+                        format!("{}: {}", e.code, e.message)
+                    }
+                })
                 .unwrap_or_else(|| {
                     if error_body.is_empty() {
                         format!("HTTP {}", status)
@@ -832,6 +838,7 @@ impl KasClient {
                         kid: kao.kid.clone(),
                         header: None, // Not used for standard TDF
                         ephemeral_public_key: kao.ephemeral_public_key.clone(),
+                        sid: kao.sid.clone(),
                     },
                 })
             })
@@ -884,6 +891,7 @@ impl KasClient {
                 kid: None,
                 header: Some(header_b64),   // NanoTDF header bytes (base64)
                 ephemeral_public_key: None, // Not used for NanoTDF rewrap
+                sid: None,
             },
         };
 

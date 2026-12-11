@@ -158,14 +158,46 @@ let policy = Policy {
 };
 ```
 
+### Standard OpenTDF policies (the default)
+
+A TDF policy for an OpenTDF platform KAS lists attribute value FQNs, as the
+OpenTDF specification defines it: `{"attribute": "<value FQN>"}` entries in
+`body.dataAttributes`. `PolicyBuilder::attribute_fqn` writes these, and the
+TDF encrypt builders (`Tdf`, `TdfJson`, `TdfJsonRpc`, `TdfCbor`) check the
+policy with `StandardPolicyValidator` before writing it. The validator checks
+that shape and the decoding rules of the Arkavo platform KAS (strict JSON, a
+hyphenated `uuid`), so a policy that KAS cannot decode fails at encrypt time
+instead of at decrypt time. It does not predict the KAS's access decision.
+NanoTDF builders take policy bytes and do not check them.
+
+```rust
+use opentdf::{PolicyBuilder, Tdf};
+
+let policy = PolicyBuilder::new()
+    .id_auto()
+    .attribute_fqn("https://example.com/attr/clearance/value/secret")?
+    .build()?;
+
+Tdf::encrypt(b"Sensitive information")
+    .kas_url("https://kas.example.com")
+    .policy(policy)
+    .to_file("example.tdf")?;
+```
+
+Policies written by the Go and JavaScript SDKs read with `Policy::from_json`,
+and members this crate does not know, such as deployment-defined markers
+beside `uuid` and `body`, are kept and written back.
+
 ### ABAC Integration with TDF
 
-The new simplified API makes ABAC policy binding effortless:
+The operator and logical conditions below are this crate's own policy format.
+A platform KAS cannot read them, so encrypting one needs another
+`PolicyValidator`: `PermissivePolicyValidator`, or your own.
 
 ```rust
 use opentdf::{
     Tdf, Policy, AttributePolicy, AttributeIdentifier,
-    AttributeValue, Operator
+    AttributeValue, Operator, PermissivePolicyValidator
 };
 use std::collections::HashMap;
 
@@ -195,10 +227,11 @@ let policy = Policy::new(
     vec!["user@example.com".to_string()]
 );
 
-// 2. Encrypt with ABAC policy - just 4 lines!
+// 2. Encrypt with the ABAC policy, for a KAS that reads this format
 Tdf::encrypt(b"Sensitive information")
     .kas_url("https://kas.example.com")
     .policy(policy)
+    .policy_validator(PermissivePolicyValidator)
     .to_file("example.tdf")?;
 
 // 3. Later: Evaluate access based on user attributes
@@ -920,12 +953,16 @@ const data = btoa('Sensitive information'); // Base64 encode
 const policy = {
   uuid: crypto.randomUUID(),
   body: {
-    attributes: [],
-    dissem: ['user@example.com']
+    dataAttributes: [
+      { attribute: 'https://example.com/attr/classification/value/secret' }
+    ],
+    dissem: []
   }
 };
 
-const result = tdf_create(
+// The policy must be a standard OpenTDF policy, which a platform KAS reads.
+// Pass 'permissive' as a fourth argument to write another policy format.
+const result = await tdf_create(
   data,
   'https://kas.example.com',
   JSON.stringify(policy)
@@ -952,7 +989,7 @@ const policy = {
   }
 };
 
-const result = tdf_create(data, 'https://kas.example.com', JSON.stringify(policy));
+const result = await tdf_create(data, 'https://kas.example.com', JSON.stringify(policy));
 console.log('Success:', result.success);
 ```
 

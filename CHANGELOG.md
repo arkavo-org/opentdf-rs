@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+Breaking: encrypt builders now write standard OpenTDF policies only, unless given another `PolicyValidator`, and several public types gain fields or variants (listed under Changed).
+
+### Added
+
+- **`PolicyValidator`**, checked by the TDF encrypt paths (`Tdf::encrypt`, `Tdf::encrypt_file`, `TdfJson::encrypt`, `TdfJsonRpc::encrypt`, `TdfCbor::encrypt`, WASM `tdf_create`) before the policy is written; NanoTDF builders, which take policy bytes, are not checked. The policy is serialized once, checked, then stored and bound as those exact bytes. The default, `StandardPolicyValidator`, accepts the standard OpenTDF policy (`{"attribute": "<value FQN>"}` entries in `body.dataAttributes`, a hyphenated `uuid`) and applies the Arkavo platform KAS's decoding rules: an object, no repeated members, no member that case-folds to a field name without being spelled exactly. It accepts the Go SDK's `kasURL` entry member, which that KAS currently refuses as a case-folded twin of `kasUrl`; this crate never writes it. `PermissivePolicyValidator` accepts any JSON object; pass it, or your own validator, with the builders' `policy_validator` method to write this crate's operator and logical conditions. WASM `tdf_create` takes an optional fourth argument, `"standard"` (default) or `"permissive"`.
+- `AttributePolicy::DataAttribute` (`DataAttribute`): a standard data attribute entry, which keeps the entry's other members, such as the Go SDK's `displayName` and `kasURL`, and writes them back. Locally it evaluates as `<name> == <value>`.
+- `Policy::extensions` and `PolicyBuilder::extension`: top-level policy members other than `uuid`, `valid_from`, `valid_to` and `body`, kept on read and written back. They were dropped.
+- `NormalizedEntitlements` and `AccessPdp::check_normalized`, to normalize an entity's entitlements once and check many resources against them (#80). Normalized once, 50 entitlement entries check in about 0.33 µs instead of 6.2 µs (local criterion run).
+- `pdp::from_proto`: reads attribute definitions from the platform's protojson (`ListAttributes` responses, a bare array or one attribute), deriving and checking FQNs and dropping inactive definitions and values (#81). An empty response (`{}`, since protojson leaves out an empty list) reads as no attributes.
+- `Policy::validate_structure`: the checks of `Policy::validate` (UUID, time window, conditions, dissemination entries) without requiring a dissemination list when attributes are present, which the OpenTDF specification does not. WASM `tdf_create` runs it before encrypting, with either `policy_validation`.
+- WASM `AccessPdp` class, for JavaScript PEPs: construct it from platform protojson, then `check(entitlements, action, resources)` (#83). The `opentdf` crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1` without the KAS client, and CI checks both.
+- `opentdf_protocol::kas`: `CONNECT_PUBLIC_KEY_PROCEDURE`, `CONNECT_REWRAP_PROCEDURE`, `ConnectError` and `parse_connect_error`, shared by the native and WASM clients (`kas_discovery` re-exports the last two).
+
+### Changed
+
+- `PolicyBuilder::attribute_fqn` writes a value FQN as `{"attribute": "<fqn>"}`, as given, instead of the `{"attribute": {"namespace", "name"}, "operator": ...}` condition the platform KAS rejected (#118). An FQN without a value still gives a presence condition.
+- `Policy::from_json` reads policies written by the Go and JavaScript SDKs, whose entries are FQN strings (#118). An entry with an FQN string and condition members (`operator`, `value`, `type`, `conditions`) is refused, because read as a data attribute it would mean equality whatever its operator said.
+- WASM `tdf_create` and `tdf_decrypt_with_kas` call the KAS over Connect, `<origin>/kas.AccessService/PublicKey` and `<origin>/kas.AccessService/Rewrap`, instead of the REST paths current platforms no longer serve (#119). As in the Go SDK, the path of the KAS URL is not used. Browsers on another origin need the KAS's CORS policy to allow the `Connect-Protocol-Version` header. `tdf_create` asks for the `rsa:2048` key and writes its `kid`.
+- WASM `tdf_decrypt_with_kas` recovers key splits: one share per `sid`, each from a key access object on a trusted KAS, combined by XOR. Every key access object is checked against the allowlist before any request. It used to send every object to the first object's KAS (#119).
+- WASM KAS errors carry the KAS's Connect error code and message instead of a fixed "Access denied: Policy evaluation failed" (#119, #43).
+- `opentdf_protocol::KeyAccessObject` gains `sid`, which rewrap requests now forward, as the Go SDK does.
+- `EncryptionError` gains `PolicyRefused`, which `TdfJson::encrypt` and `TdfJsonRpc::encrypt` return when the policy validator refuses the policy.
+
+### Fixed
+
+- `FullyQualifiedAttribute` and `AttributeFqn` lowercase FQNs with ASCII rules, as `AccessPdp` and the platform do. They used Unicode rules, so an FQN with a non-ASCII character could differ between the builders and the PDP (#139).
+- The live KAS key-fetch integration tests use the Connect transport (#120).
+
 ## [0.26.1] — 2026-12-11
 
 ### Fixed

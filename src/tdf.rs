@@ -3,10 +3,14 @@
 //! This module provides a clean, fluent API for common TDF operations.
 
 use crate::archive::{TdfArchiveBuilder, TdfArchiveMemoryBuilder, TdfError};
-use crate::manifest::{IntegrityInformationExt, KeyAccessExt, TdfManifest, TdfManifestExt};
+use crate::manifest::{IntegrityInformationExt, KeyAccessExt, TdfManifest};
 use crate::policy::Policy;
+use crate::policy_validation::{
+    PolicyValidator, StandardPolicyValidator, error_messages, policy_json_for_tdf,
+};
 use opentdf_crypto::TdfEncryption;
 use std::path::Path;
+use std::sync::Arc;
 
 #[cfg(feature = "kas-client")]
 use crate::archive::{DEFAULT_MAX_PAYLOAD_SIZE, TdfArchive};
@@ -138,6 +142,7 @@ pub struct TdfEncryptBuilder {
     kas_public_key_pem: Option<String>,
     kas_key_id: Option<String>,
     policy: Option<Policy>,
+    policy_validator: Arc<dyn PolicyValidator>,
     mime_type: Option<String>,
     segment_size: usize,
 }
@@ -152,6 +157,7 @@ impl TdfEncryptBuilder {
             kas_public_key_pem: None,
             kas_key_id: None,
             policy: None,
+            policy_validator: Arc::new(StandardPolicyValidator),
             mime_type: None,
             segment_size: DEFAULT_SEGMENT_SIZE,
         }
@@ -197,6 +203,18 @@ impl TdfEncryptBuilder {
     #[must_use]
     pub fn policy(mut self, policy: Policy) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Check the policy with `validator` before it is written.
+    ///
+    /// The default, [`StandardPolicyValidator`](crate::StandardPolicyValidator),
+    /// refuses anything but the standard OpenTDF policy a platform KAS reads.
+    /// Pass [`PermissivePolicyValidator`](crate::PermissivePolicyValidator), or
+    /// a validator of your own, to write another policy format.
+    #[must_use]
+    pub fn policy_validator(mut self, validator: impl PolicyValidator + 'static) -> Self {
+        self.policy_validator = Arc::new(validator);
         self
     }
 
@@ -307,20 +325,15 @@ impl TdfEncryptBuilder {
 
         // Set policy if provided
         if let Some(policy) = self.policy {
-            manifest
-                .set_policy(&policy)
-                .map_err(|e| TdfError::PolicyValidationFailed {
-                    policy_id: policy.uuid.clone(),
-                    errors: vec![e.to_string()],
+            // Serialize once, check, then store and bind exactly those bytes
+            let policy_json =
+                policy_json_for_tdf(&policy, &*self.policy_validator).map_err(|e| {
+                    TdfError::PolicyValidationFailed {
+                        policy_id: policy.uuid.clone(),
+                        errors: error_messages(&e),
+                    }
                 })?;
-
-            // Generate policy binding
-            let policy_json = policy
-                .to_json()
-                .map_err(|e| TdfError::PolicyValidationFailed {
-                    policy_id: policy.uuid.clone(),
-                    errors: vec![format!("Policy serialization failed: {}", e)],
-                })?;
+            manifest.set_policy_raw(&policy_json);
 
             manifest.encryption_information.key_access[0]
                 .generate_policy_binding_raw(&policy_json, tdf_encryption.payload_key())
@@ -380,6 +393,7 @@ pub struct TdfEncryptFileBuilder {
     kas_public_key_pem: Option<String>,
     kas_key_id: Option<String>,
     policy: Option<Policy>,
+    policy_validator: Arc<dyn PolicyValidator>,
     mime_type: Option<String>,
     segment_size: usize,
 }
@@ -395,6 +409,7 @@ impl TdfEncryptFileBuilder {
             kas_public_key_pem: None,
             kas_key_id: None,
             policy: None,
+            policy_validator: Arc::new(StandardPolicyValidator),
             mime_type: None,
             segment_size: DEFAULT_SEGMENT_SIZE,
         }
@@ -434,6 +449,18 @@ impl TdfEncryptFileBuilder {
         self
     }
 
+    /// Check the policy with `validator` before it is written.
+    ///
+    /// The default, [`StandardPolicyValidator`](crate::StandardPolicyValidator),
+    /// refuses anything but the standard OpenTDF policy a platform KAS reads.
+    /// Pass [`PermissivePolicyValidator`](crate::PermissivePolicyValidator), or
+    /// a validator of your own, to write another policy format.
+    #[must_use]
+    pub fn policy_validator(mut self, validator: impl PolicyValidator + 'static) -> Self {
+        self.policy_validator = Arc::new(validator);
+        self
+    }
+
     /// Set the MIME type for the encrypted file
     #[must_use]
     pub fn mime_type(mut self, mime_type: impl Into<String>) -> Self {
@@ -470,6 +497,7 @@ impl TdfEncryptFileBuilder {
         if let Some(policy) = self.policy {
             builder = builder.policy(policy);
         }
+        builder.policy_validator = self.policy_validator;
 
         if let Some(mime_type) = self.mime_type {
             builder = builder.mime_type(mime_type);
@@ -661,7 +689,7 @@ mod tests {
     #[test]
     fn test_with_policy() -> Result<(), Box<dyn std::error::Error>> {
         let policy = Policy::new(
-            "test-uuid".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -675,6 +703,39 @@ mod tests {
             .to_file(temp_file.path())?;
 
         assert!(temp_file.path().exists());
+        Ok(())
+    }
+
+    /// The default validator refuses this crate's operator conditions, which a
+    /// platform KAS cannot read; another validator lets them through.
+    #[test]
+    fn non_standard_policies_need_another_validator() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::policy::{AttributeIdentifier, AttributePolicy, AttributeValue, Operator};
+
+        let conditions = Policy::new(
+            uuid::Uuid::new_v4().to_string(),
+            vec![AttributePolicy::condition(
+                AttributeIdentifier::new("example.com", "level"),
+                Operator::MinimumOf,
+                AttributeValue::String("secret".into()),
+            )],
+            vec![],
+        );
+        let refused = Tdf::encrypt(b"x".to_vec())
+            .kas_url("https://kas.example.com")
+            .policy(conditions.clone())
+            .to_bytes();
+        assert!(
+            matches!(refused, Err(TdfError::PolicyValidationFailed { .. })),
+            "{refused:?}"
+        );
+
+        let temp_file = NamedTempFile::new()?;
+        Tdf::encrypt(b"x".to_vec())
+            .kas_url("https://kas.example.com")
+            .policy(conditions)
+            .policy_validator(crate::PermissivePolicyValidator)
+            .to_file(temp_file.path())?;
         Ok(())
     }
 

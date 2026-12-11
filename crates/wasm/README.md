@@ -68,11 +68,14 @@ const trustedKasUrls = ['https://kas.example.com'];
 
 // Create a TDF
 const data = btoa('Sensitive information'); // Base64 encode
+// A standard OpenTDF policy: attribute value FQNs, as a platform KAS reads them
 const policy = {
   uuid: crypto.randomUUID(),
   body: {
-    attributes: [],
-    dissem: ['user@example.com']
+    dataAttributes: [
+      { attribute: 'https://example.com/attr/classification/value/secret' }
+    ],
+    dissem: []
   }
 };
 
@@ -142,6 +145,10 @@ if (accessResult.success) {
 
 ### Complex ABAC Policies
 
+These operator and logical conditions are this crate's own policy format. A
+platform KAS cannot read them, so `tdf_create` refuses them unless you pass
+`'permissive'` as its fourth argument; `access_evaluate` evaluates them locally.
+
 ```javascript
 // Create a policy requiring both clearance and department
 const complexPolicy = {
@@ -175,10 +182,11 @@ const fullPolicy = {
   }
 };
 
-const result = tdf_create(
+const result = await tdf_create(
   btoa('Classified data'),
   'https://kas.example.com',
-  JSON.stringify(fullPolicy)
+  JSON.stringify(fullPolicy),
+  'permissive'
 );
 ```
 
@@ -188,16 +196,17 @@ const result = tdf_create(
 
 Returns the version of the OpenTDF WASM library.
 
-### `tdf_create(data: string, kas_url: string, policy_json: string): WasmResult`
+### `tdf_create(data: string, kas_url: string, policy_json: string, policy_validation?: string): Promise<WasmResult>`
 
 Creates a TDF archive with encrypted data.
 
 **Parameters:**
 - `data`: Base64-encoded data to encrypt
-- `kas_url`: KAS (Key Access Service) URL
+- `kas_url`: KAS (Key Access Service) URL, written into the TDF. The RSA public key is fetched over Connect from `<origin>/kas.AccessService/PublicKey`; the URL's path is not used for the request.
 - `policy_json`: JSON string containing the policy
+- `policy_validation` (optional): `'standard'` (the default) accepts only a standard OpenTDF policy, with `{"attribute": "<value FQN>"}` entries and a hyphenated `uuid`, which a platform KAS reads. `'permissive'` accepts any JSON object.
 
-**Returns:** `WasmResult` with base64-encoded TDF archive in `data` field
+**Returns:** Promise resolving to `WasmResult` with base64-encoded TDF archive in `data` field
 
 ### `tdf_read(tdf_data: string): WasmResult`
 
@@ -221,18 +230,17 @@ Decrypts a TDF archive using the KAS rewrap protocol (async).
 
 **Flow:**
 1. Parses TDF manifest and extracts policy/key access info
-2. Checks the manifest's KAS URL against `allowed_kas_urls`, and stops if it is not trusted
+2. Checks the KAS URLs of the manifest's key access objects against `allowed_kas_urls`; each key split needs one on a trusted KAS, or it stops
 3. Generates ephemeral RSA-2048 key pair
-4. Builds and signs JWT rewrap request (ES256)
-5. POSTs to KAS `/v2/rewrap` endpoint with OAuth token
-6. Unwraps returned key using RSA-OAEP (SHA-1)
+4. For each split, builds and signs a JWT rewrap request (ES256) for one trusted key access object, with its `sid`
+5. POSTs it to the KAS's Connect endpoint, `<origin>/kas.AccessService/Rewrap`, with the OAuth token, trying the split's next trusted object if the KAS refuses
+6. Unwraps each returned share using RSA-OAEP (SHA-1), and XORs the shares into the payload key
 7. Decrypts payload with AES-256-GCM
 
 **Error Handling:**
-- Untrusted KAS: the TDF names a KAS that is not in `allowed_kas_urls`, or `allowed_kas_urls` is empty. No request is made.
+- Untrusted KAS: a key split of the TDF is held only by KAS that are not in `allowed_kas_urls`, or `allowed_kas_urls` is empty. No request is made.
 - Invalid KAS URL: the TDF's KAS URL, or an entry of `allowed_kas_urls`, is not `https` (or `http` on a loopback host), or cannot be parsed
-- 401: Invalid OAuth token
-- 403: Access denied (policy evaluation failed)
+- 401 and 403: the error carries the KAS's own Connect error code and message, for example `KAS rewrap: access denied by KAS (permission_denied: ...)`
 - Network errors: CORS or connectivity issues, or a redirect from the KAS (redirects are refused)
 
 Calling without `allowed_kas_urls` (the two-argument form of earlier releases) throws a `TypeError`. It never falls back to the KAS named by the TDF.
@@ -334,8 +342,8 @@ The WASM module includes **full KAS (Key Access Service) integration** for both 
 - Checks the KAS named by the TDF against the caller's allowlist
 - Generates ephemeral RSA-2048 key pair
 - Signs JWT rewrap request with P-256 ECDSA (ES256)
-- POSTs to KAS `/v2/rewrap` endpoint with OAuth token
-- Unwraps returned key with RSA-OAEP
+- POSTs to the KAS's Connect endpoint, `<origin>/kas.AccessService/Rewrap`, with OAuth token
+- Unwraps returned key with RSA-OAEP, recombining key splits
 - Decrypts payload with AES-256-GCM
 - All cryptographic operations happen in WASM
 
@@ -355,7 +363,7 @@ The rules:
 - **No userinfo, query or fragment** in the TDF's KAS URL.
 - **No redirects.** The rewrap request refuses redirects, so a KAS cannot forward your token to another host.
 
-Only the origin of an entry is compared; its path is ignored. The path comes from the TDF, so a TDF can direct the rewrap request, with your token, to any path under a trusted origin. List origins that are dedicated to a KAS, not origins that also serve unrelated content.
+Only origins are compared, and only an origin is used: the rewrap request always goes to `<origin>/kas.AccessService/Rewrap`, the Connect procedure the KAS serves at the root of its origin, as the Go SDK sends it. The path of an entry, and of the TDF's KAS URL, is ignored, so `https://kas.example.com` and `https://kas.example.com/kas` are the same KAS.
 
 Take the list from your application's configuration. Do not build it from the TDF, for example from `tdf_read()` output: that trusts whatever the TDF says.
 
@@ -372,7 +380,7 @@ KAS must be configured to allow CORS requests from your domain:
 ```
 Access-Control-Allow-Origin: https://your-domain.com
 Access-Control-Allow-Methods: GET, POST, OPTIONS
-Access-Control-Allow-Headers: Authorization, Content-Type, Accept
+Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Connect-Protocol-Version
 ```
 
 ### Security Guarantees

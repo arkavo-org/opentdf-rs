@@ -53,9 +53,13 @@ use crate::manifest::{
     TdfManifest, inline_method_iv,
 };
 use crate::policy::Policy;
+use crate::policy_validation::{
+    PolicyValidator, StandardPolicyValidator, error_messages, policy_json_for_tdf,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use opentdf_crypto::{EncryptionError, TdfEncryption, calculate_policy_binding};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// AES-256-GCM nonce length in bytes; `method.iv` must carry at least this many.
 const GCM_NONCE_LENGTH: usize = 12;
@@ -229,6 +233,7 @@ pub struct TdfJsonBuilder {
     kas_public_key_pem: Option<String>,
     kas_key_id: Option<String>,
     policy: Option<Policy>,
+    policy_validator: Arc<dyn PolicyValidator>,
     mime_type: Option<String>,
     include_created: bool,
 }
@@ -273,6 +278,7 @@ impl TdfJson {
             kas_public_key_pem: None,
             kas_key_id: None,
             policy: None,
+            policy_validator: Arc::new(StandardPolicyValidator),
             mime_type: None,
             include_created: true,
         }
@@ -417,6 +423,18 @@ impl TdfJsonBuilder {
         self
     }
 
+    /// Check the policy with `validator` before it is written.
+    ///
+    /// The default, [`StandardPolicyValidator`](crate::StandardPolicyValidator),
+    /// refuses anything but the standard OpenTDF policy a platform KAS reads.
+    /// Pass [`PermissivePolicyValidator`](crate::PermissivePolicyValidator), or
+    /// a validator of your own, to write another policy format.
+    #[must_use]
+    pub fn policy_validator(mut self, validator: impl PolicyValidator + 'static) -> Self {
+        self.policy_validator = Arc::new(validator);
+        self
+    }
+
     /// Set the MIME type of the original data
     #[must_use]
     pub fn mime_type(mut self, mime_type: &str) -> Self {
@@ -449,8 +467,8 @@ impl TdfJsonBuilder {
         let payload_key = tdf_encryption.payload_key();
 
         // Create policy binding
-        let policy_json =
-            serde_json::to_string(&policy).map_err(|_| EncryptionError::KeyGenerationError)?;
+        let policy_json = policy_json_for_tdf(&policy, &*self.policy_validator)
+            .map_err(|e| EncryptionError::PolicyRefused(error_messages(&e).join("; ")))?;
         let policy_b64 = BASE64.encode(policy_json.as_bytes());
 
         // Calculate policy binding hash
@@ -593,6 +611,7 @@ pub struct TdfJsonRpcBuilder {
     data: Vec<u8>,
     kas_url: Option<String>,
     policy: Option<Policy>,
+    policy_validator: Arc<dyn PolicyValidator>,
     mime_type: String,
 }
 
@@ -624,6 +643,7 @@ impl TdfJsonRpc {
             data: data.to_vec(),
             kas_url: None,
             policy: None,
+            policy_validator: Arc::new(StandardPolicyValidator),
             mime_type: "application/octet-stream".to_string(),
         }
     }
@@ -852,6 +872,18 @@ impl TdfJsonRpcBuilder {
         self
     }
 
+    /// Check the policy with `validator` before it is written.
+    ///
+    /// The default, [`StandardPolicyValidator`](crate::StandardPolicyValidator),
+    /// refuses anything but the standard OpenTDF policy a platform KAS reads.
+    /// Pass [`PermissivePolicyValidator`](crate::PermissivePolicyValidator), or
+    /// a validator of your own, to write another policy format.
+    #[must_use]
+    pub fn policy_validator(mut self, validator: impl PolicyValidator + 'static) -> Self {
+        self.policy_validator = Arc::new(validator);
+        self
+    }
+
     /// Set the MIME type of the original data
     #[must_use]
     pub fn mime_type(mut self, mime_type: &str) -> Self {
@@ -879,8 +911,8 @@ impl TdfJsonRpcBuilder {
         let payload_key = tdf_encryption.payload_key();
 
         // Create policy binding
-        let policy_json =
-            serde_json::to_string(&policy).map_err(|_| EncryptionError::KeyGenerationError)?;
+        let policy_json = policy_json_for_tdf(&policy, &*self.policy_validator)
+            .map_err(|e| EncryptionError::PolicyRefused(error_messages(&e).join("; ")))?;
         let policy_b64 = BASE64.encode(policy_json.as_bytes());
 
         // Calculate policy binding hash
@@ -1005,7 +1037,7 @@ mod tests {
     #[test]
     fn test_create_jsonrpc_envelope() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1027,7 +1059,7 @@ mod tests {
     #[test]
     fn test_serialize_deserialize() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1054,7 +1086,7 @@ mod tests {
     #[test]
     fn test_decrypt_with_key() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1161,7 +1193,7 @@ mod tests {
     #[test]
     fn test_decrypt_with_wrong_key() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1182,7 +1214,7 @@ mod tests {
     #[test]
     fn test_decrypt_with_invalid_key_length() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1210,7 +1242,7 @@ mod tests {
     #[test]
     fn test_builder_missing_kas_url() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1232,7 +1264,7 @@ mod tests {
     #[test]
     fn test_roundtrip_encryption_decryption() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1272,7 +1304,7 @@ mod tests {
     #[test]
     fn test_empty_payload() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1289,7 +1321,7 @@ mod tests {
     #[test]
     fn test_large_payload() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1313,7 +1345,7 @@ mod tests {
     #[test]
     fn test_custom_mime_type() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1336,7 +1368,7 @@ mod tests {
     #[test]
     fn test_tdf_json_create_envelope() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1367,7 +1399,7 @@ mod tests {
     #[test]
     fn test_tdf_json_policy_binding_matches_manifest_policy() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1397,7 +1429,7 @@ mod tests {
     #[test]
     fn test_tdf_json_serialize_deserialize() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1431,7 +1463,7 @@ mod tests {
     #[test]
     fn test_tdf_json_decrypt_with_key() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1542,7 +1574,7 @@ mod tests {
     #[test]
     fn test_tdf_json_format_id() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1562,7 +1594,7 @@ mod tests {
     #[test]
     fn test_tdf_json_to_bytes() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1588,7 +1620,7 @@ mod tests {
     #[test]
     fn test_tdf_json_no_created_timestamp() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1613,7 +1645,7 @@ mod tests {
     #[test]
     fn test_tdf_json_to_standard_manifest() {
         let policy = Policy::new(
-            "test-policy".to_string(),
+            uuid::Uuid::new_v4().to_string(),
             vec![],
             vec!["user@example.com".to_string()],
         );
@@ -1780,7 +1812,7 @@ mod tests {
     #[cfg(feature = "kas-client")]
     #[test]
     fn tdf_json_writes_12_byte_method_iv_and_decrypts() {
-        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
+        let policy = Policy::new(uuid::Uuid::new_v4().to_string(), vec![], vec![]);
         let (private_pem, public_pem) = generate_test_ec_key_pair();
 
         let envelope = TdfJson::encrypt(b"twelve byte iv")
@@ -1820,7 +1852,7 @@ mod tests {
     /// payload key. Any other length is refused.
     #[test]
     fn tdf_json_rpc_writes_12_byte_method_iv_and_decrypts() {
-        let policy = Policy::new("test-policy".to_string(), vec![], vec![]);
+        let policy = Policy::new(uuid::Uuid::new_v4().to_string(), vec![], vec![]);
         let tdf_encryption = TdfEncryption::new().unwrap();
         let payload_key = tdf_encryption.payload_key().to_vec();
 

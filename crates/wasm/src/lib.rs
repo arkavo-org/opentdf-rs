@@ -5,6 +5,7 @@ use wasm_bindgen::prelude::*;
 
 mod kas;
 mod kas_trust;
+pub mod pdp;
 /// WebCrypto RSA-OAEP operations via browser's SubtleCrypto API
 pub mod webcrypto;
 
@@ -67,18 +68,41 @@ impl WasmResult {
 /// * `data` - Base64-encoded data to encrypt
 /// * `kas_url` - KAS (Key Access Service) URL
 /// * `policy_json` - JSON string containing the policy
+/// * `policy_validation` - optional: `"standard"` (the default) accepts only
+///   the standard OpenTDF policy a platform KAS reads, with attribute value
+///   FQN entries; `"permissive"` accepts any JSON object, such as this
+///   crate's operator and logical conditions
 ///
 /// # Returns
 /// Promise resolving to WasmResult with base64-encoded TDF archive
 #[wasm_bindgen]
-pub async fn tdf_create(data: String, kas_url: String, policy_json: String) -> WasmResult {
-    match _tdf_create_impl(&data, &kas_url, &policy_json).await {
+pub async fn tdf_create(
+    data: String,
+    kas_url: String,
+    policy_json: String,
+    policy_validation: Option<String>,
+) -> WasmResult {
+    let validator: Box<dyn PolicyValidator> = match policy_validation.as_deref() {
+        None | Some("standard") => Box::new(StandardPolicyValidator),
+        Some("permissive") => Box::new(PermissivePolicyValidator),
+        Some(other) => {
+            return WasmResult::err(format!(
+                "Unknown policy_validation {other:?}: use \"standard\" or \"permissive\""
+            ));
+        }
+    };
+    match _tdf_create_impl(&data, &kas_url, &policy_json, &*validator).await {
         Ok(result) => WasmResult::ok(result),
         Err(e) => WasmResult::err(e),
     }
 }
 
-async fn _tdf_create_impl(data: &str, kas_url: &str, policy_json: &str) -> Result<String, String> {
+async fn _tdf_create_impl(
+    data: &str,
+    kas_url: &str,
+    policy_json: &str,
+    validator: &dyn PolicyValidator,
+) -> Result<String, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
     // Step 1: Fetch KAS public key from the server
@@ -89,11 +113,14 @@ async fn _tdf_create_impl(data: &str, kas_url: &str, policy_json: &str) -> Resul
         .decode(data)
         .map_err(|e| format!("Failed to decode data: {}", e))?;
 
-    // Step 3: Parse and validate policy
+    // Step 3: Parse and validate the policy: UUID, time window, conditions
+    // and dissem entries. validate_structure, not validate, because a
+    // standard policy may have attributes and no dissem list. Its wire
+    // format is checked in step 9.
     let policy: Policy =
         serde_json::from_str(policy_json).map_err(|e| format!("Failed to parse policy: {}", e))?;
     policy
-        .validate()
+        .validate_structure()
         .map_err(|e| format!("Invalid policy: {}", e))?;
 
     // Step 4: Create TDF encryption instance with generated keys
@@ -123,15 +150,27 @@ async fn _tdf_create_impl(data: &str, kas_url: &str, policy_json: &str) -> Resul
     manifest.encryption_information.method.algorithm = "AES-256-GCM".to_string();
     manifest.encryption_information.method.iv = String::new(); // Segments have their own IVs
 
-    // Step 9: Set policy on manifest
-    manifest
-        .set_policy(&policy)
-        .map_err(|e| format!("Failed to set policy: {}", e))?;
-
-    // Step 10: Generate policy binding
+    // Step 9: Serialize the policy once, check it with the caller's
+    // validator, then store and bind exactly those bytes
     let policy_json_bytes = policy
         .to_json()
         .map_err(|e| format!("Failed to serialize policy: {}", e))?;
+    validator
+        .validate(&policy_json_bytes)
+        .map_err(|e| match e {
+            PolicyError::ValidationFailed(errors) => format!(
+                "Policy is not a standard OpenTDF policy: {}",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            other => format!("Policy refused: {}", other),
+        })?;
+    manifest.set_policy_raw(&policy_json_bytes);
+
+    // Step 10: Generate policy binding
 
     manifest.encryption_information.key_access[0]
         .generate_policy_binding_raw(&policy_json_bytes, tdf_encryption.payload_key())
@@ -139,7 +178,9 @@ async fn _tdf_create_impl(data: &str, kas_url: &str, policy_json: &str) -> Resul
 
     // Step 11: Set wrapped key and kid
     manifest.encryption_information.key_access[0].wrapped_key = wrapped_key;
-    manifest.encryption_information.key_access[0].kid = Some(kas_key_response.kid);
+    // protojson omits an empty kid; write none rather than ""
+    manifest.encryption_information.key_access[0].kid =
+        Some(kas_key_response.kid).filter(|kid| !kid.is_empty());
 
     // Step 12: Set segment information in manifest
     use opentdf::manifest::Segment;
@@ -229,18 +270,20 @@ fn _tdf_read_impl(tdf_data: &str) -> Result<String, String> {
 ///
 /// This performs the complete KAS rewrap flow:
 /// 1. Parse TDF manifest and extract policy/key access info
-/// 2. Check the manifest's KAS URL against `allowed_kas_urls`
+/// 2. Check the KAS URL of each key access object against `allowed_kas_urls`
 /// 3. Generate ephemeral RSA-2048 key pair
-/// 4. Build and sign JWT rewrap request (ES256)
-/// 5. POST to KAS /v2/rewrap endpoint with OAuth token
-/// 6. Unwrap returned key using RSA-OAEP (SHA-1)
+/// 4. For each key split, build and sign a JWT rewrap request (ES256) for one
+///    trusted key access object, with its `sid`
+/// 5. POST it to the KAS's Connect endpoint,
+///    `<origin>/kas.AccessService/Rewrap`, with OAuth token
+/// 6. Unwrap each returned share using RSA-OAEP (SHA-1) and XOR the shares
 /// 7. Decrypt payload with AES-256-GCM
 ///
 /// # Security
 /// A TDF is untrusted input and names its own KAS. The OAuth token is sent
-/// only if the origin (scheme, host and port) of that KAS URL equals the
-/// origin of an entry of `allowed_kas_urls`; otherwise decryption fails before
-/// any request is made. An empty list rejects every TDF. URLs must use
+/// only to a KAS whose origin (scheme, host and port) equals the origin of an
+/// entry of `allowed_kas_urls`; if a key split has no such KAS, decryption
+/// fails before any request is made. An empty list rejects every TDF. URLs must use
 /// `https`, except `http` for loopback hosts during development. Redirects
 /// from the KAS are not followed.
 ///
@@ -286,30 +329,38 @@ async fn _tdf_decrypt_with_kas_impl(
         .by_index()
         .map_err(|e| format!("Failed to read TDF entry: {}", e))?;
 
-    // Step 2: Decide whether the KAS named by the manifest may be contacted.
+    // Step 2: Decide which KAS the manifest names may be contacted.
     //
-    // The manifest is untrusted and the rewrap request carries the caller's
-    // bearer token, so this runs before anything else is done with the TDF.
-    let rewrap_endpoint = kas_trust::trusted_rewrap_endpoint(&entry.manifest, allowed_kas_urls)
-        .map_err(|e| e.to_string())?;
+    // The manifest is untrusted and every rewrap request carries the
+    // caller's bearer token, so this runs before anything else is done with
+    // the TDF: each key split needs a key access object on a trusted KAS,
+    // and only those objects are ever sent.
+    let trusted = kas_trust::TrustedKas::new(allowed_kas_urls).map_err(|e| e.to_string())?;
+    let plan =
+        kas_trust::trusted_split_plan(&entry.manifest, &trusted).map_err(|e| e.to_string())?;
 
     // Step 3: Generate ephemeral RSA-2048 key pair (via WebCrypto)
     let ephemeral_keypair = kas::generate_rsa_keypair().await?;
 
-    // Step 4: Build unsigned rewrap request
-    let unsigned_request =
-        kas::build_rewrap_request(&entry.manifest, &ephemeral_keypair.public_key_pem)?;
-
-    // Step 5: Sign request with JWT (ES256)
-    let signed_token = kas::create_signed_jwt(&unsigned_request)?;
-
-    // Step 6: POST to the trusted KAS /v2/rewrap endpoint
-    let rewrap_response =
-        kas::post_rewrap_request(&rewrap_endpoint, kas_token, &signed_token).await?;
-
-    // Step 7: Unwrap payload key using RSA-OAEP (via WebCrypto)
-    let payload_key =
-        kas::unwrap_rsa_oaep(&rewrap_response.wrapped_key, &ephemeral_keypair.private_key).await?;
+    // Steps 4-7: for each split, rewrap its key access objects in manifest
+    // order until one KAS releases the share; the payload key is the XOR of
+    // the shares (a TDF without splits has one share, the key itself).
+    let mut shares = Vec::with_capacity(plan.len());
+    for candidates in &plan {
+        let mut last_error = String::new();
+        let mut share = None;
+        for candidate in candidates {
+            match rewrap_share(&entry.manifest, candidate, &ephemeral_keypair, kas_token).await {
+                Ok(value) => {
+                    share = Some(value);
+                    break;
+                }
+                Err(e) => last_error = e,
+            }
+        }
+        shares.push(share.ok_or(last_error)?);
+    }
+    let payload_key = opentdf::key_split::combine_shares(&shares).map_err(|e| e.to_string())?;
 
     // Step 8: Decrypt payload
     //
@@ -322,6 +373,28 @@ async fn _tdf_decrypt_with_kas_impl(
 
     // Step 9: Return base64-encoded plaintext
     Ok(BASE64.encode(&plaintext))
+}
+
+/// Rewrap one key access object at its trusted KAS and unwrap the share
+async fn rewrap_share(
+    manifest: &TdfManifest,
+    candidate: &kas_trust::TrustedKeyAccess,
+    ephemeral_keypair: &kas::EphemeralRsaKeyPair,
+    kas_token: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let unsigned_request =
+        kas::build_rewrap_request(manifest, candidate.index, &ephemeral_keypair.public_key_pem)?;
+    let signed_token = kas::create_signed_jwt(&unsigned_request)?;
+    let rewrap_response = kas::post_rewrap_request(
+        &candidate.endpoint,
+        kas_token,
+        &signed_token,
+        &kas::key_access_object_id(candidate.index),
+    )
+    .await?;
+    let share =
+        kas::unwrap_rsa_oaep(&rewrap_response.wrapped_key, &ephemeral_keypair.private_key).await?;
+    Ok(zeroize::Zeroizing::new(share))
 }
 
 /// Create a policy from JSON
@@ -517,10 +590,132 @@ mod tests {
         BASE64.encode(builder.finish().unwrap())
     }
 
+    /// Replace `globalThis.fetch` with a stub that records the request in
+    /// `globalThis.__kasSeen` ({url, method, headers, body}) and answers with
+    /// `status` and `body`. Tests run one at a time in one Node process, so
+    /// each test installs its own stub.
+    fn stub_fetch(status: u16, body: &str) {
+        let stub = js_sys::Function::new_with_args(
+            "request",
+            &format!(
+                "return request.text().then(text => {{
+                    globalThis.__kasSeen = {{
+                        url: request.url,
+                        method: request.method,
+                        connect: request.headers.get('connect-protocol-version'),
+                        contentType: request.headers.get('content-type'),
+                        authorization: request.headers.get('authorization'),
+                        body: text,
+                    }};
+                    return new Response({body}, {{ status: {status} }});
+                }});",
+                body = serde_json::to_string(body).unwrap(),
+            ),
+        );
+        js_sys::Reflect::set(&js_sys::global(), &"fetch".into(), &stub).unwrap();
+    }
+
+    /// A member of the request the fetch stub last saw, as a string
+    fn seen(member: &str) -> Option<String> {
+        let seen = js_sys::Reflect::get(&js_sys::global(), &"__kasSeen".into()).ok()?;
+        js_sys::Reflect::get(&seen, &member.into())
+            .ok()?
+            .as_string()
+    }
+
+    #[wasm_bindgen_test]
+    async fn public_key_is_fetched_over_connect() {
+        stub_fetch(
+            200,
+            r#"{"publicKey":"-----BEGIN PUBLIC KEY-----","kid":"r1"}"#,
+        );
+        let key = kas::fetch_kas_public_key("https://kas.example.com/kas")
+            .await
+            .unwrap();
+        assert_eq!(key.kid, "r1");
+        assert_eq!(
+            seen("url").as_deref(),
+            Some("https://kas.example.com/kas.AccessService/PublicKey")
+        );
+        assert_eq!(seen("method").as_deref(), Some("POST"));
+        assert_eq!(seen("connect").as_deref(), Some("1"));
+        assert_eq!(seen("contentType").as_deref(), Some("application/json"));
+        assert_eq!(seen("body").as_deref(), Some(r#"{"algorithm":"rsa:2048"}"#));
+        assert_eq!(seen("authorization"), None);
+    }
+
+    #[wasm_bindgen_test]
+    async fn tdf_create_still_validates_the_policy_structure() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        stub_fetch(
+            200,
+            r#"{"publicKey":"-----BEGIN PUBLIC KEY-----","kid":"r1"}"#,
+        );
+        let inverted = r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","valid_from":"2030-01-01T00:00:00Z","valid_to":"2020-01-01T00:00:00Z","body":{"dataAttributes":[{"attribute":{"namespace":"a","name":"b"},"operator":"equals"}]}}"#;
+        let result = tdf_create(
+            BASE64.encode(b"x"),
+            "https://kas.example.com".to_string(),
+            inverted.to_string(),
+            Some("permissive".to_string()),
+        )
+        .await;
+        let error = result.error().unwrap_or_default();
+        assert!(error.starts_with("Invalid policy"), "{error}");
+    }
+
+    #[wasm_bindgen_test]
+    async fn public_key_errors_keep_the_kas_explanation() {
+        stub_fetch(404, "404 page not found");
+        let error = kas::fetch_kas_public_key("https://kas.example.com")
+            .await
+            .unwrap_err();
+        assert!(
+            error.ends_with("failed: HTTP 404: 404 page not found"),
+            "{error}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn rewrap_goes_to_the_trusted_kas_over_connect_and_reports_its_error() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        stub_fetch(403, r#"{"code":"permission_denied","message":"forbidden"}"#);
+        let mut manifest = TdfManifest::new(
+            "0.payload".to_string(),
+            "https://kas.example.com/kas".to_string(),
+        );
+        manifest.encryption_information.policy =
+            BASE64.encode(r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{}}"#);
+
+        let result = tdf_decrypt_with_kas(
+            tdf_with_manifest(&manifest),
+            "token".to_string(),
+            vec!["https://kas.example.com".to_string()],
+        )
+        .await;
+
+        assert!(!result.success());
+        assert_eq!(
+            result.error().as_deref(),
+            Some("KAS rewrap: access denied by KAS (permission_denied: forbidden)")
+        );
+        assert_eq!(
+            seen("url").as_deref(),
+            Some("https://kas.example.com/kas.AccessService/Rewrap")
+        );
+        assert_eq!(seen("method").as_deref(), Some("POST"));
+        assert_eq!(seen("connect").as_deref(), Some("1"));
+        assert_eq!(seen("authorization").as_deref(), Some("Bearer token"));
+        let body: serde_json::Value = serde_json::from_str(&seen("body").unwrap()).unwrap();
+        assert!(body["signedRequestToken"].is_string());
+    }
+
     /// The error `tdf_decrypt_with_kas` must fail with for this TDF and allowlist
     fn expected_trust_error(kas_url: &str, allowed: &[String]) -> String {
         let manifest = TdfManifest::new("0.payload".to_string(), kas_url.to_string());
-        kas_trust::trusted_rewrap_endpoint(&manifest, allowed)
+        kas_trust::TrustedKas::new(allowed)
+            .and_then(|trusted| kas_trust::trusted_split_plan(&manifest, &trusted))
             .unwrap_err()
             .to_string()
     }

@@ -17,8 +17,8 @@ use base64::{
 };
 use mockito::Server;
 use opentdf::{
-    AttributeIdentifier, AttributePolicy, AttributeValue, Operator, Policy, Tdf, TdfArchive,
-    kas::KasClient, kas_discovery::OpentdfConfiguration,
+    AttributePolicy, DataAttribute, Policy, Tdf, TdfArchive, kas::KasClient,
+    kas_discovery::OpentdfConfiguration,
 };
 use opentdf_crypto::MlKemLevel;
 use opentdf_kas::{
@@ -33,13 +33,8 @@ const PLAINTEXT: &[u8] = b"protected by ML-KEM-1024";
 fn policy() -> Policy {
     Policy::new(
         "6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90".to_string(),
-        vec![AttributePolicy::condition(
-            AttributeIdentifier {
-                namespace: "example.com".to_string(),
-                name: "clearance".to_string(),
-            },
-            Operator::Equals,
-            AttributeValue::String("secret".to_string()),
+        vec![AttributePolicy::DataAttribute(
+            DataAttribute::new("https://example.com/attr/clearance/value/secret").unwrap(),
         )],
         vec![],
     )

@@ -3,12 +3,19 @@
 //! This module provides KAS integration for browser environments,
 //! enabling secure key wrapping and rewrap protocol.
 //!
+//! The KAS is called over the Connect protocol (unary JSON), as the native
+//! client and the Go SDK do: `POST <origin>/kas.AccessService/PublicKey` and
+//! `POST <origin>/kas.AccessService/Rewrap`, with `Connect-Protocol-Version: 1`.
+//! A browser on another origin needs the KAS's CORS policy to allow the
+//! `Authorization`, `Content-Type` and `Connect-Protocol-Version` headers.
+//!
 //! RSA operations use WebCrypto (SubtleCrypto) for:
 //! - Constant-time operations (browser-native)
 //! - No RUSTSEC-2023-0071 vulnerability exposure
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use opentdf_protocol::kas::*;
+use opentdf_protocol::parse_connect_error;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -22,26 +29,20 @@ use crate::webcrypto;
 pub struct KasPublicKeyResponse {
     #[serde(rename = "publicKey")]
     pub public_key: String, // PEM-encoded RSA public key
-    pub kid: String, // Key ID
+    /// Key ID; protojson omits it when empty
+    #[serde(default)]
+    pub kid: String,
 }
 
-/// Fetch the KAS public key from the platform
+/// Validate a KAS URL and build its Connect public key endpoint.
 ///
-/// Uses browser's Fetch API to retrieve the KAS public key.
-///
-/// # Arguments
-///
-/// * `kas_url` - Base URL of the KAS service (e.g., "http://localhost:8080/kas")
-///
-/// # Returns
-///
-/// The KAS public key response with PEM-encoded RSA public key and key ID
-/// Validate and build the KAS public key endpoint URL.
-///
-/// Enforces HTTPS (allowing HTTP only for loopback hosts), rejects userinfo,
-/// query strings, and fragments, and builds the path via `url::Url`.
-fn build_public_key_endpoint(kas_url: &str) -> Result<String, String> {
-    let mut parsed =
+/// Enforces HTTPS (allowing HTTP only for loopback hosts) and rejects
+/// userinfo, query strings and fragments. The KAS serves Connect at the root
+/// of its origin, so the URL's path is dropped, as the Go SDK does:
+/// `https://kas.example.com/kas` gives
+/// `https://kas.example.com/kas.AccessService/PublicKey`.
+pub(crate) fn build_public_key_endpoint(kas_url: &str) -> Result<String, String> {
+    let parsed =
         url::Url::parse(kas_url).map_err(|e| format!("Invalid KAS URL '{}': {}", kas_url, e))?;
 
     match parsed.scheme() {
@@ -75,14 +76,71 @@ fn build_public_key_endpoint(kas_url: &str) -> Result<String, String> {
         return Err("KAS URL must not contain query or fragment".to_string());
     }
 
-    let base_path = parsed.path().trim_end_matches('/');
-    let new_path = if base_path.ends_with("/kas") {
-        format!("{}/v2/kas_public_key", base_path)
-    } else {
-        format!("{}/kas/v2/kas_public_key", base_path)
-    };
-    parsed.set_path(&new_path);
-    Ok(parsed.into())
+    Ok(format!(
+        "{}{}",
+        parsed.origin().ascii_serialization(),
+        CONNECT_PUBLIC_KEY_PROCEDURE
+    ))
+}
+
+/// Longest KAS response body quoted in an error message
+const MAX_ERROR_BODY: usize = 512;
+
+/// The KAS's own explanation of a failed call: the Connect error envelope's
+/// `code: message`, else the start of the body, else the status.
+pub(crate) fn kas_error_detail(status: u16, body: &str) -> String {
+    if let Some(e) = parse_connect_error(body) {
+        return if e.message.is_empty() {
+            e.code
+        } else {
+            format!("{}: {}", e.code, e.message)
+        };
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return format!("HTTP {status}");
+    }
+    match body.char_indices().nth(MAX_ERROR_BODY) {
+        Some((cut, _)) => format!("HTTP {status}: {}...", &body[..cut]),
+        None => format!("HTTP {status}: {body}"),
+    }
+}
+
+/// The error message for a failed KAS call, keeping the KAS's explanation
+pub(crate) fn kas_http_error(what: &str, status: u16, body: &str) -> String {
+    let detail = kas_error_detail(status, body);
+    match status {
+        401 => format!("{what}: authentication failed ({detail})"),
+        403 => format!("{what}: access denied by KAS ({detail})"),
+        _ => format!("{what} failed: {detail}"),
+    }
+}
+
+/// Read a failed response's body as text, for [`kas_http_error`]
+async fn response_text(resp: &Response) -> String {
+    match resp.text() {
+        Ok(promise) => JsFuture::from(promise)
+            .await
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Set the headers of a Connect unary JSON call
+fn set_connect_headers(request: &Request) -> Result<(), String> {
+    let headers = request.headers();
+    for (name, value) in [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+        ("Connect-Protocol-Version", "1"),
+    ] {
+        headers
+            .set(name, value)
+            .map_err(|e| format!("Failed to set {name} header: {:?}", e))?;
+    }
+    Ok(())
 }
 
 /// Issue a `fetch(request)` call in either a browser `Window` or a Web Worker / global context.
@@ -104,23 +162,26 @@ fn fetch_with_request(request: &Request) -> Result<js_sys::Promise, String> {
         .map_err(|_| "fetch did not return a Promise".to_string())
 }
 
+/// Fetch the KAS's RSA public key over Connect
+///
+/// `kas_url` is the KAS URL written into the TDF (for example
+/// `https://platform.example.com/kas`); the request goes to
+/// `<origin>/kas.AccessService/PublicKey` and asks for the `rsa:2048` key,
+/// which `tdf_create` wraps with RSA-OAEP. Redirects are refused, so a 3xx
+/// cannot substitute a public key from another host.
 pub async fn fetch_kas_public_key(kas_url: &str) -> Result<KasPublicKeyResponse, String> {
     let endpoint = build_public_key_endpoint(kas_url)?;
 
-    // Create request (refuse redirects so a 3xx cannot substitute a public key from another host)
+    let body = serde_json::json!({ "algorithm": algorithm::RSA_2048 }).to_string();
     let opts = RequestInit::new();
-    opts.set_method("GET");
+    opts.set_method("POST");
     opts.set_mode(RequestMode::Cors);
     opts.set_redirect(RequestRedirect::Error);
+    opts.set_body(&wasm_bindgen::JsValue::from_str(&body));
 
     let request = Request::new_with_str_and_init(&endpoint, &opts)
         .map_err(|e| format!("Failed to create request: {:?}", e))?;
-
-    // Add headers
-    request
-        .headers()
-        .set("Accept", "application/json")
-        .map_err(|e| format!("Failed to set headers: {:?}", e))?;
+    set_connect_headers(&request)?;
 
     // Make the request using browser/worker fetch API
     let resp_value = JsFuture::from(fetch_with_request(&request)?)
@@ -131,12 +192,15 @@ pub async fn fetch_kas_public_key(kas_url: &str) -> Result<KasPublicKeyResponse,
         .dyn_into()
         .map_err(|_| "Response is not a Response object")?;
 
-    // Check status
     if !resp.ok() {
-        return Err(format!("HTTP error: {}", resp.status()));
+        let body = response_text(&resp).await;
+        return Err(kas_http_error(
+            &format!("KAS public key request to {endpoint}"),
+            resp.status(),
+            &body,
+        ));
     }
 
-    // Parse JSON
     let json = JsFuture::from(
         resp.json()
             .map_err(|e| format!("Failed to get JSON: {:?}", e))?,
@@ -144,7 +208,6 @@ pub async fn fetch_kas_public_key(kas_url: &str) -> Result<KasPublicKeyResponse,
     .await
     .map_err(|e| format!("Failed to parse JSON: {:?}", e))?;
 
-    // Convert to Rust struct
     let key_response: KasPublicKeyResponse = serde_wasm_bindgen::from_value(json)
         .map_err(|e| format!("Failed to deserialize response: {:?}", e))?;
 
@@ -199,12 +262,14 @@ pub async fn generate_rsa_keypair() -> Result<EphemeralRsaKeyPair, String> {
 
 // Protocol structs are now imported from opentdf_protocol::kas
 
-/// Build unsigned rewrap request from TDF manifest
+/// Build the unsigned rewrap request for one key access object
 ///
-/// Extracts policy UUID and key access information from the TDF manifest
-/// and constructs a rewrap request for KAS authorization.
+/// Carries the manifest's policy and the key access object at `index` in
+/// `encryptionInformation.keyAccess`, under the id `kao-<index>`, with its
+/// split id (`sid`), as the Go SDK sends it.
 pub fn build_rewrap_request(
     manifest: &opentdf::TdfManifest,
+    index: usize,
     client_public_key_pem: &str,
 ) -> Result<UnsignedRewrapRequest, String> {
     // Extract policy UUID from base64-encoded policy JSON
@@ -226,30 +291,11 @@ pub fn build_rewrap_request(
         return Err(format!("Invalid UUID format: {}", policy_uuid));
     }
 
-    // Build key access objects from manifest
-    let key_access_objects: Vec<KeyAccessObjectWrapper> = manifest
+    let kao = manifest
         .encryption_information
         .key_access
-        .iter()
-        .enumerate()
-        .map(|(idx, kao)| KeyAccessObjectWrapper {
-            key_access_object_id: format!("kao-{}", idx),
-            key_access_object: KeyAccessObject {
-                key_type: kao.access_type.clone(),
-                url: kao.url.clone(),
-                protocol: kao.protocol.clone(),
-                wrapped_key: kao.wrapped_key.clone(),
-                policy_binding: KasPolicyBinding {
-                    hash: kao.policy_binding.hash.clone(),
-                    algorithm: Some(kao.policy_binding.alg.clone()),
-                },
-                encrypted_metadata: kao.encrypted_metadata.clone(),
-                kid: kao.kid.clone(),
-                header: None, // Only used for NanoTDF rewrap requests
-                ephemeral_public_key: kao.ephemeral_public_key.clone(),
-            },
-        })
-        .collect();
+        .get(index)
+        .ok_or_else(|| format!("No key access object {index} in the manifest"))?;
 
     Ok(UnsignedRewrapRequest {
         client_public_key: client_public_key_pem.to_string(),
@@ -259,9 +305,17 @@ pub fn build_rewrap_request(
                 id: policy_uuid,
                 body: manifest.encryption_information.policy.clone(),
             },
-            key_access_objects,
+            key_access_objects: vec![KeyAccessObjectWrapper {
+                key_access_object_id: key_access_object_id(index),
+                key_access_object: KeyAccessObject::from(kao),
+            }],
         }],
     })
+}
+
+/// The id a key access object is sent under in a rewrap request
+pub(crate) fn key_access_object_id(index: usize) -> String {
+    format!("kao-{index}")
 }
 
 /// Create signed JWT (ES256) for rewrap request
@@ -337,6 +391,7 @@ pub async fn post_rewrap_request(
     endpoint: &TrustedRewrapEndpoint,
     oauth_token: &str,
     signed_token: &str,
+    key_access_object_id: &str,
 ) -> Result<UnwrappedResponse, String> {
     // Build request body
     let request_body = serde_json::json!({
@@ -360,14 +415,7 @@ pub async fn post_rewrap_request(
         .headers()
         .set("Authorization", &format!("Bearer {}", oauth_token))
         .map_err(|e| format!("Failed to set auth header: {:?}", e))?;
-    request
-        .headers()
-        .set("Content-Type", "application/json")
-        .map_err(|e| format!("Failed to set content-type: {:?}", e))?;
-    request
-        .headers()
-        .set("Accept", "application/json")
-        .map_err(|e| format!("Failed to set accept header: {:?}", e))?;
+    set_connect_headers(&request)?;
 
     // Make request (works in both Window and Web Worker contexts)
     let resp_value = JsFuture::from(fetch_with_request(&request)?)
@@ -378,14 +426,10 @@ pub async fn post_rewrap_request(
         .dyn_into()
         .map_err(|_| "Response is not a Response object")?;
 
-    // Handle HTTP errors
+    // Handle HTTP errors, keeping the KAS's own explanation
     if !resp.ok() {
-        let status = resp.status();
-        return Err(match status {
-            401 => "Authentication failed: Invalid OAuth token".to_string(),
-            403 => "Access denied: Policy evaluation failed".to_string(),
-            _ => format!("HTTP error: {}", status),
-        });
+        let body = response_text(&resp).await;
+        return Err(kas_http_error("KAS rewrap", resp.status(), &body));
     }
 
     // Parse response JSON
@@ -399,20 +443,30 @@ pub async fn post_rewrap_request(
     let rewrap_resp: RewrapResponse = serde_wasm_bindgen::from_value(json)
         .map_err(|e| format!("Failed to deserialize response: {:?}", e))?;
 
-    // Extract wrapped key from response: prefer the first permitted result
-    // (supporting out-of-order multi-KAO responses), falling back to reporting
-    // the first denial if none permitted.
-    let policy_result = rewrap_resp
-        .responses
-        .first()
-        .ok_or("Empty response from KAS")?;
+    let wrapped_key = wrapped_key_for(&rewrap_resp, key_access_object_id)?;
+    Ok(UnwrappedResponse { wrapped_key })
+}
 
-    let key_result = policy_result
-        .results
-        .iter()
-        .find(|r| r.status == "permit")
-        .or_else(|| policy_result.results.first())
-        .ok_or("No key results in response")?;
+/// The wrapped key the KAS returned for `key_access_object_id`, or the
+/// KAS's reason for refusing it
+///
+/// Each request carries one key access object, so when no result carries
+/// its id (a KAS that omits the id, which protojson does when it is empty,
+/// or names the field differently) a response with exactly one result is
+/// that object's result, as the native client reads it.
+pub(crate) fn wrapped_key_for(
+    rewrap_resp: &RewrapResponse,
+    key_access_object_id: &str,
+) -> Result<Vec<u8>, String> {
+    let mut results = rewrap_resp.responses.iter().flat_map(|r| r.results.iter());
+    let key_result = results
+        .clone()
+        .find(|r| r.key_access_object_id == key_access_object_id)
+        .or_else(|| match (results.next(), results.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        })
+        .ok_or_else(|| format!("KAS returned no result for {key_access_object_id}"))?;
 
     // Check access status
     if key_result.status != "permit" {
@@ -436,11 +490,9 @@ pub async fn post_rewrap_request(
         })
         .ok_or("Missing wrapped key in response")?;
 
-    let wrapped_key = BASE64
+    BASE64
         .decode(wrapped_key_b64)
-        .map_err(|e| format!("Failed to decode wrapped key: {}", e))?;
-
-    Ok(UnwrappedResponse { wrapped_key })
+        .map_err(|e| format!("Failed to decode wrapped key: {}", e))
 }
 
 /// Unwrap payload key using RSA-OAEP (SHA-1) decryption via WebCrypto (async)
@@ -477,30 +529,156 @@ mod tests {
 
     #[test]
     fn test_build_public_key_endpoint_security() {
-        assert_eq!(
-            build_public_key_endpoint("https://kas.example.com").unwrap(),
-            "https://kas.example.com/kas/v2/kas_public_key"
-        );
-        assert_eq!(
-            build_public_key_endpoint("https://kas.example.com/kas").unwrap(),
-            "https://kas.example.com/kas/v2/kas_public_key"
-        );
-        assert_eq!(
-            build_public_key_endpoint("https://kas.example.com/kas/").unwrap(),
-            "https://kas.example.com/kas/v2/kas_public_key"
-        );
-        assert_eq!(
-            build_public_key_endpoint("http://localhost:8080/kas").unwrap(),
-            "http://localhost:8080/kas/v2/kas_public_key"
-        );
-        assert_eq!(
-            build_public_key_endpoint("http://127.0.0.1:8080").unwrap(),
-            "http://127.0.0.1:8080/kas/v2/kas_public_key"
-        );
+        // Connect is served at the KAS origin; the URL's path is dropped
+        for (kas_url, expected) in [
+            (
+                "https://kas.example.com",
+                "https://kas.example.com/kas.AccessService/PublicKey",
+            ),
+            (
+                "https://kas.example.com/kas",
+                "https://kas.example.com/kas.AccessService/PublicKey",
+            ),
+            (
+                "https://kas.example.com/kas/",
+                "https://kas.example.com/kas.AccessService/PublicKey",
+            ),
+            (
+                "https://platform.arkavo.net",
+                "https://platform.arkavo.net/kas.AccessService/PublicKey",
+            ),
+            (
+                "http://localhost:8080/kas",
+                "http://localhost:8080/kas.AccessService/PublicKey",
+            ),
+            (
+                "http://127.0.0.1:8080",
+                "http://127.0.0.1:8080/kas.AccessService/PublicKey",
+            ),
+            (
+                "https://kas.example.com:443/kas",
+                "https://kas.example.com/kas.AccessService/PublicKey",
+            ),
+        ] {
+            assert_eq!(
+                build_public_key_endpoint(kas_url).unwrap(),
+                expected,
+                "{kas_url}"
+            );
+        }
         assert!(build_public_key_endpoint("http://kas.example.com/kas").is_err());
         assert!(build_public_key_endpoint("https://user:pass@kas.example.com/kas").is_err());
         assert!(build_public_key_endpoint("https://kas.example.com/kas?foo=bar").is_err());
         assert!(build_public_key_endpoint("https://kas.example.com/kas#frag").is_err());
         assert!(build_public_key_endpoint("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn public_key_response_without_kid_reads() {
+        let response: KasPublicKeyResponse =
+            serde_json::from_str(r#"{"publicKey":"-----BEGIN PUBLIC KEY-----"}"#).unwrap();
+        assert_eq!(response.kid, "");
+    }
+
+    #[test]
+    fn kas_errors_keep_the_kas_explanation() {
+        // A Connect error envelope (#43 showed only "Policy evaluation failed")
+        assert_eq!(
+            kas_http_error(
+                "KAS rewrap",
+                403,
+                r#"{"code":"permission_denied","message":"forbidden"}"#
+            ),
+            "KAS rewrap: access denied by KAS (permission_denied: forbidden)"
+        );
+        assert_eq!(
+            kas_http_error("KAS rewrap", 401, r#"{"code":"unauthenticated"}"#),
+            "KAS rewrap: authentication failed (unauthenticated)"
+        );
+        assert_eq!(
+            kas_http_error("KAS rewrap", 404, "404 page not found\n"),
+            "KAS rewrap failed: HTTP 404: 404 page not found"
+        );
+        assert_eq!(
+            kas_http_error("KAS rewrap", 502, ""),
+            "KAS rewrap failed: HTTP 502"
+        );
+        let long = "x".repeat(MAX_ERROR_BODY + 100);
+        let detail = kas_error_detail(500, &long);
+        assert!(detail.ends_with("..."));
+        assert!(detail.len() < MAX_ERROR_BODY + 20);
+    }
+
+    fn rewrap_response(json: serde_json::Value) -> RewrapResponse {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn the_result_for_the_requested_object_is_used() {
+        let resp = rewrap_response(serde_json::json!({
+            "responses": [{"policyId": "p", "results": [
+                {"keyAccessObjectId": "kao-0", "status": "fail", "error": "nope"},
+                {"keyAccessObjectId": "kao-2", "status": "permit", "kasWrappedKey": "AQID"}
+            ]}]
+        }));
+        assert_eq!(wrapped_key_for(&resp, "kao-2").unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            wrapped_key_for(&resp, "kao-0").unwrap_err(),
+            "KAS denied access: nope"
+        );
+        // Two results, neither for kao-1: no guessing
+        assert!(wrapped_key_for(&resp, "kao-1").is_err());
+    }
+
+    #[test]
+    fn a_single_result_without_the_id_is_the_requested_objects() {
+        // protojson omits an empty id; examples/mock_kas_server.rs names it "id"
+        for result in [
+            serde_json::json!({"status": "permit", "kasWrappedKey": "AQID"}),
+            serde_json::json!({"id": "kao-0", "status": "permit", "kasWrappedKey": "AQID"}),
+        ] {
+            let resp = rewrap_response(serde_json::json!({
+                "responses": [{"policyId": "p", "results": [result]}]
+            }));
+            assert_eq!(wrapped_key_for(&resp, "kao-0").unwrap(), vec![1, 2, 3]);
+        }
+        let denied = rewrap_response(serde_json::json!({
+            "responses": [{"results": [{"status": "fail", "error": "no"}]}]
+        }));
+        assert_eq!(
+            wrapped_key_for(&denied, "kao-0").unwrap_err(),
+            "KAS denied access: no"
+        );
+        let empty = rewrap_response(serde_json::json!({"responses": []}));
+        assert!(wrapped_key_for(&empty, "kao-0").is_err());
+    }
+
+    #[test]
+    fn rewrap_request_carries_one_object_and_its_split_id() {
+        use opentdf::manifest::KeyAccess;
+
+        let mut manifest = opentdf::TdfManifest::new(
+            "0.payload".to_string(),
+            "https://kas.example.com".to_string(),
+        );
+        manifest.encryption_information.policy =
+            BASE64.encode(r#"{"uuid":"6f1a3e2c-0b7d-4c55-9a1e-2d8f4b6c7e90","body":{}}"#);
+        let mut second = KeyAccess::new("https://kas-b.example.com".to_string());
+        second.sid = Some("s2".to_string());
+        manifest.encryption_information.key_access.push(second);
+
+        let request = build_rewrap_request(&manifest, 1, "PEM").unwrap();
+        let kaos = &request.requests[0].key_access_objects;
+        assert_eq!(kaos.len(), 1);
+        assert_eq!(kaos[0].key_access_object_id, "kao-1");
+        assert_eq!(kaos[0].key_access_object.url, "https://kas-b.example.com");
+        let json = serde_json::to_value(&kaos[0].key_access_object).unwrap();
+        assert_eq!(json["sid"], "s2");
+        // The binding is sent as the manifest holds it, with its algorithm
+        let binding = &manifest.encryption_information.key_access[1].policy_binding;
+        assert_eq!(json["policyBinding"]["hash"], binding.hash.as_str());
+        assert_eq!(json["policyBinding"]["algorithm"], binding.alg.as_str());
+        assert_eq!(json["type"], "wrapped");
+        assert!(build_rewrap_request(&manifest, 2, "PEM").is_err());
     }
 }
