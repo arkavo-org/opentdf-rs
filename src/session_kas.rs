@@ -15,13 +15,19 @@
 //!   (default [`DEFAULT_AUDIENCE_ATTRIBUTE`]).
 //! - Policy `dissem`: the session's subject. `validTo`: the session's end.
 //! - One signed assertion, [`TTL_ASSERTION_ID`]: the issuer's ML-DSA-87
-//!   (FIPS 204) signature over `{iss, sid, iat, ttl}`, the policy and the
-//!   payload's root signature, as a JWS with `alg` `ML-DSA-87`. Its
-//!   `iat + ttl` is the session's end. A store that publishes the object
-//!   (an Iroh node) keeps it for that TTL and no longer: [`session_ttl`].
-//! - Payload: a JSON envelope `{v, aud, sub, sid, exp, data}` that repeats
-//!   the bindings, so a session object copied under another session's id is
-//!   refused after decryption too.
+//!   (FIPS 204) signature over `{iss, sid, gen, iat, ttl, ended}`, the policy
+//!   and the payload's root signature, as a JWS with `alg` `ML-DSA-87`. Its
+//!   `iat + ttl` is the session's end, at most [`MAX_TTL_SECONDS`] after
+//!   `iat`. A store that publishes the object (an Iroh node) keeps it for
+//!   that TTL and no longer: [`session_ttl`]. `gen` is the session's
+//!   generation (+1 on every renewal), so an older object can't be served
+//!   in place of the current one, and `ended` marks the signed end of a
+//!   session ([`SessionSealer::seal_end`]), which a store keeps until the TTL
+//!   so a replayed older object can't bring the session back.
+//! - Payload: a JSON envelope `{v, aud, sub, sid, gen, cnf, exp, data}` that
+//!   repeats the bindings, so a session object copied under another
+//!   session's id is refused after decryption too. `cnf` is the thumbprint of
+//!   the session's device key: the request must prove possession of it.
 //!
 //! # The decision ([`SessionKas::open`])
 //!
@@ -33,9 +39,13 @@
 //!    module refuses a token whose verified algorithm was anything else.
 //! 2. The token's `iss` is the issuer this KAS trusts, and it has not
 //!    expired.
-//! 3. The token's `aud` names this KAS's audience.
+//! 3. The token's `aud` is exactly this KAS's audience (one audience only,
+//!    so a token one service received can't be replayed to another), and
+//!    it names a device key the caller has verified this request's proof of
+//!    possession with.
 //! 4. The TTL assertion verifies under the issuer's ML-DSA-87 key, names the
-//!    token's session, and has not run out.
+//!    token's session and generation, has not ended or run out, was not
+//!    issued in the future, and is no longer than [`MAX_TTL_SECONDS`].
 //! 5. The policy's attributes pass the Access PDP ([`crate::pdp`]) with the
 //!    entitlements the token's audiences grant (`read` on each audience
 //!    value). The PDP knows only this KAS's audience value, so a policy that
@@ -43,8 +53,8 @@
 //! 6. The policy's `dissem` is exactly the token's `sub`, and its `validTo`
 //!    is the assertion's end.
 //! 7. The policy binding verifies under the unwrapped key, and after
-//!    decryption the envelope's `aud`, `sub`, `sid` and `exp` match the
-//!    token and the policy.
+//!    decryption the envelope's `aud`, `sub`, `sid`, `gen`, `cnf` and `exp`
+//!    match the token and the policy.
 //!
 //! The KAS private key can stay in an HSM or a cloud KMS
 //! ([`SessionKas::with_decapsulate`]), or in process for an offline KAS
@@ -86,6 +96,13 @@ pub const TTL_ASSERTION_ALG: &str = "ML-DSA-87";
 /// Domain separator inside the TTL assertion's signed payload.
 const TTL_ASSERTION_CONTEXT: &str = "arkavo-session-ttl-v1";
 
+/// The longest TTL a session object may carry: a session's maximum life
+/// (authnz-rs `SESSION_MAX_SECONDS`).
+pub const MAX_TTL_SECONDS: u64 = 86_400;
+
+/// How far in the future a TTL assertion's `iat` may be.
+pub const CLOCK_SKEW_SECONDS: i64 = 60;
+
 /// The `mlkem-wrapped` key access type.
 const MLKEM_WRAPPED: &str = "mlkem-wrapped";
 
@@ -110,10 +127,17 @@ pub struct VerifiedToken {
     pub alg: TokenSignature,
     pub iss: String,
     pub sub: String,
-    /// Every audience the token names.
+    /// The token's audiences. A session KAS accepts exactly one: its own.
     pub aud: Vec<String>,
     /// The session object the token names.
     pub sid: String,
+    /// The session generation the token was minted for.
+    pub generation: u64,
+    /// The thumbprint of the token's signed `cnf` key, with which the caller
+    /// has verified a fresh proof of possession on this request (a DPoP
+    /// proof over the method, the URL, the token's hash and a nonce, its
+    /// `jti` not seen before). Empty means no proof: refused.
+    pub cnf: Vec<u8>,
     pub exp: i64,
 }
 
@@ -122,17 +146,24 @@ pub struct VerifiedToken {
 pub struct SessionObject {
     pub sid: String,
     pub sub: String,
+    pub generation: u64,
     pub exp: i64,
     pub data: serde_json::Value,
 }
 
 /// What a session object's verified TTL assertion says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionTtl {
+    /// The session the object belongs to.
+    pub sid: String,
+    /// Its generation.
+    pub generation: u64,
     /// When the session object was sealed (Unix seconds).
     pub iat: i64,
     /// How long it lives, in seconds.
     pub ttl: u64,
+    /// Whether this object is the signed end of the session.
+    pub ended: bool,
 }
 
 impl SessionTtl {
@@ -155,8 +186,14 @@ pub enum Denied {
     NotPostQuantum,
     Issuer,
     TokenExpired,
-    /// The token does not name this KAS's audience.
+    /// The token does not name exactly this KAS's audience.
     Audience,
+    /// The token names no device key, or not the session's.
+    ProofOfPossession,
+    /// The object is another generation of the session than the token's.
+    Generation,
+    /// The object is the signed end of the session.
+    SessionEnded,
     /// The TTL assertion is missing, does not verify, or does not match this
     /// object.
     Assertion,
@@ -166,8 +203,8 @@ pub enum Denied {
     Subject,
     /// The assertion's or the envelope's `sid` is not the token's.
     Session,
-    /// The session's TTL has run out, or the policy, assertion and envelope
-    /// disagree on its end.
+    /// The session's TTL has run out, is too long or starts in the future,
+    /// or the policy, assertion and envelope disagree on its end.
     SessionExpired,
 }
 
@@ -302,6 +339,10 @@ struct Envelope {
     aud: String,
     sub: String,
     sid: String,
+    #[serde(rename = "gen")]
+    generation: u64,
+    /// The device key's thumbprint, base64url.
+    cnf: String,
     exp: i64,
     data: serde_json::Value,
 }
@@ -312,8 +353,11 @@ struct Envelope {
 struct TtlStatement {
     iss: String,
     sid: String,
+    #[serde(rename = "gen")]
+    generation: u64,
     iat: i64,
     ttl: u64,
+    ended: bool,
 }
 
 /// What the TTL assertion's JWS signs. It names the TDF's policy and its
@@ -437,9 +481,15 @@ pub fn session_ttl(
     let doc = TdfCbor::from_bytes(session_object)
         .map_err(|e| SessionKasError::Malformed(e.to_string()))?;
     let s = verify_ttl_assertion(&doc, verifier)?;
+    if s.ttl == 0 || s.ttl > MAX_TTL_SECONDS {
+        return Err(SessionKasError::Denied(Denied::SessionExpired));
+    }
     Ok(SessionTtl {
+        sid: s.sid,
+        generation: s.generation,
         iat: s.iat,
         ttl: s.ttl,
+        ended: s.ended,
     })
 }
 
@@ -517,23 +567,49 @@ impl SessionSealer {
         })
     }
 
-    /// Seal `data` as the session object `sid` of `sub`, sealed at `iat`
-    /// (Unix seconds) and readable by this sealer's audience for `ttl`
-    /// seconds.
-    pub fn seal(
-        &self,
-        sub: &str,
-        sid: &str,
-        iat: i64,
-        ttl: u64,
-        data: &serde_json::Value,
-    ) -> Result<Vec<u8>, SessionKasError> {
-        if sub.is_empty() || sid.is_empty() || ttl == 0 {
+    /// Seal one generation of a live session as its session object for this
+    /// sealer's audience.
+    pub fn seal(&self, session: &SessionSeal<'_>) -> Result<Vec<u8>, SessionKasError> {
+        if session.cnf.is_empty() {
             return Err(SessionKasError::Malformed(
-                "sub, sid and a non-zero ttl are required".into(),
+                "a session object names its device key (cnf)".into(),
             ));
         }
-        let exp = SessionTtl { iat, ttl }.expires_at();
+        self.seal_inner(session, false)
+    }
+
+    /// Seal the signed end of a session (sign-out, revocation, account
+    /// deletion): generation `session.gen`, no data. A store that holds it
+    /// refuses older generations of `session.sid` until its TTL has run out,
+    /// and a KAS refuses to open it.
+    pub fn seal_end(&self, session: &SessionSeal<'_>) -> Result<Vec<u8>, SessionKasError> {
+        let ended = SessionSeal {
+            data: &serde_json::Value::Null,
+            ..*session
+        };
+        self.seal_inner(&ended, true)
+    }
+
+    fn seal_inner(
+        &self,
+        session: &SessionSeal<'_>,
+        ended: bool,
+    ) -> Result<Vec<u8>, SessionKasError> {
+        let SessionSeal {
+            sub,
+            sid,
+            generation,
+            iat,
+            ttl,
+            cnf,
+            data,
+        } = *session;
+        if sub.is_empty() || sid.is_empty() || ttl == 0 || ttl > MAX_TTL_SECONDS {
+            return Err(SessionKasError::Malformed(format!(
+                "sub, sid and a ttl of 1..={MAX_TTL_SECONDS} seconds are required"
+            )));
+        }
+        let exp = iat.saturating_add(ttl as i64);
         let valid_to = OffsetDateTime::from_unix_timestamp(exp)
             .map_err(|e| SessionKasError::Malformed(format!("iat + ttl: {e}")))?;
         let attribute = DataAttribute::new(self.audience_value_fqn.clone())
@@ -550,6 +626,8 @@ impl SessionSealer {
                 aud: self.audience.clone(),
                 sub: sub.to_string(),
                 sid: sid.to_string(),
+                generation,
+                cnf: B64URL.encode(cnf),
                 exp,
                 data: data.clone(),
             })
@@ -569,8 +647,10 @@ impl SessionSealer {
             TtlStatement {
                 iss: self.signer.issuer().to_string(),
                 sid: sid.to_string(),
+                generation,
                 iat,
                 ttl,
+                ended,
             },
             &info.policy,
             &info.integrity_information.root_signature.sig,
@@ -579,6 +659,27 @@ impl SessionSealer {
         doc.to_bytes()
             .map_err(|e| SessionKasError::Crypto(e.to_string()))
     }
+}
+
+/// One generation of a session, to seal.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionSeal<'a> {
+    /// The account.
+    pub sub: &'a str,
+    /// The session's id.
+    pub sid: &'a str,
+    /// The session's generation: +1 on every renewal.
+    pub generation: u64,
+    /// When it is sealed (Unix seconds).
+    pub iat: i64,
+    /// How long the object lives, at most [`MAX_TTL_SECONDS`].
+    pub ttl: u64,
+    /// The thumbprint of the session's device key, which a request must
+    /// prove possession of. Use an ML-DSA-87 key (a Secure Enclave
+    /// `SecureEnclave.MLDSA87` key on Apple devices) and SHA-384.
+    pub cnf: &'a [u8],
+    /// The session state the audience reads.
+    pub data: &'a serde_json::Value,
 }
 
 /// A caller-supplied ML-KEM-1024 decapsulation (an HSM or a KMS key): takes
@@ -725,12 +826,11 @@ impl SessionKas {
         if token.exp <= now {
             return deny(Denied::TokenExpired);
         }
-        if !token
-            .aud
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&self.audience))
-        {
+        if token.aud.len() != 1 || !token.aud[0].eq_ignore_ascii_case(&self.audience) {
             return deny(Denied::Audience);
+        }
+        if token.cnf.is_empty() {
+            return deny(Denied::ProofOfPossession);
         }
 
         // The container.
@@ -759,9 +859,24 @@ impl SessionKas {
         if statement.sid != token.sid {
             return deny(Denied::Session);
         }
+        if statement.generation != token.generation {
+            return deny(Denied::Generation);
+        }
+        if statement.ended {
+            return deny(Denied::SessionEnded);
+        }
+        if statement.ttl == 0
+            || statement.ttl > MAX_TTL_SECONDS
+            || statement.iat > now.saturating_add(CLOCK_SKEW_SECONDS)
+        {
+            return deny(Denied::SessionExpired);
+        }
         let lifetime = SessionTtl {
+            sid: statement.sid,
+            generation: statement.generation,
             iat: statement.iat,
             ttl: statement.ttl,
+            ended: statement.ended,
         };
         if lifetime.remaining(now) == 0 {
             return deny(Denied::SessionExpired);
@@ -842,12 +957,19 @@ impl SessionKas {
         if envelope.sid != token.sid {
             return deny(Denied::Session);
         }
+        if envelope.generation != token.generation {
+            return deny(Denied::Generation);
+        }
+        if envelope.cnf != B64URL.encode(&token.cnf) {
+            return deny(Denied::ProofOfPossession);
+        }
         if envelope.exp != lifetime.expires_at() {
             return deny(Denied::SessionExpired);
         }
         Ok(SessionObject {
             sid: envelope.sid,
             sub: envelope.sub,
+            generation: envelope.generation,
             exp: envelope.exp,
             data: envelope.data,
         })
@@ -866,6 +988,8 @@ mod tests {
     const KID: &str = "s1";
     const NOW: i64 = 1_800_000_000;
     const DAY: u64 = 86_400;
+    const CNF: &[u8] = &[7u8; 48];
+    const GEN: u64 = 3;
 
     struct Fixture {
         kas: SessionKas,
@@ -901,6 +1025,23 @@ mod tests {
         }
     }
 
+    fn data() -> serde_json::Value {
+        serde_json::json!({ "assertion_at": 1_799_990_000, "renewed": 3 })
+    }
+
+    fn session(ttl: u64) -> SessionSeal<'static> {
+        static DATA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        SessionSeal {
+            sub: SUB,
+            sid: SID,
+            generation: GEN,
+            iat: NOW,
+            ttl,
+            cnf: CNF,
+            data: DATA.get_or_init(data),
+        }
+    }
+
     fn token() -> VerifiedToken {
         VerifiedToken {
             alg: TokenSignature::MlDsa87,
@@ -908,12 +1049,10 @@ mod tests {
             sub: SUB.into(),
             aud: vec![AUD.into()],
             sid: SID.into(),
+            generation: GEN,
+            cnf: CNF.to_vec(),
             exp: NOW + 900,
         }
-    }
-
-    fn data() -> serde_json::Value {
-        serde_json::json!({ "device_key": "AQID", "generation": 3 })
     }
 
     fn denied(r: Result<SessionObject, SessionKasError>) -> Denied {
@@ -932,10 +1071,11 @@ mod tests {
     #[test]
     fn round_trips_for_its_audience() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, DAY, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(DAY)).unwrap();
         let opened = f.kas.open(&sealed, &token(), NOW).unwrap();
         assert_eq!(opened.sid, SID);
         assert_eq!(opened.sub, SUB);
+        assert_eq!(opened.generation, GEN);
         assert_eq!(opened.exp, NOW + DAY as i64);
         assert_eq!(opened.data, data());
     }
@@ -943,7 +1083,7 @@ mod tests {
     #[test]
     fn policy_names_only_the_audience_and_the_subject() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
         let doc = TdfCbor::from_bytes(&sealed).unwrap();
         let info = &doc.manifest.encryption_information;
         assert_eq!(info.key_access[0].access_type, MLKEM_WRAPPED);
@@ -959,9 +1099,18 @@ mod tests {
     #[test]
     fn the_ttl_assertion_is_the_store_ttl() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, DAY, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(DAY)).unwrap();
         let ttl = session_ttl(&sealed, &f.verifier).unwrap();
-        assert_eq!(ttl, SessionTtl { iat: NOW, ttl: DAY });
+        assert_eq!(
+            ttl,
+            SessionTtl {
+                sid: SID.into(),
+                generation: GEN,
+                iat: NOW,
+                ttl: DAY,
+                ended: false
+            }
+        );
         assert_eq!(ttl.remaining(NOW + 100), DAY - 100);
         assert_eq!(ttl.remaining(NOW + DAY as i64 + 1), 0);
         let doc = TdfCbor::from_bytes(&sealed).unwrap();
@@ -983,7 +1132,7 @@ mod tests {
     #[test]
     fn a_ttl_from_another_issuer_or_a_changed_ttl_is_refused() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
         let stranger = MlDsa87Signer::generate(ISS).unwrap().verifier();
         assert!(matches!(
             session_ttl(&sealed, &stranger),
@@ -993,7 +1142,7 @@ mod tests {
         // Lengthen the TTL in the statement: it no longer matches what was signed.
         let longer = reencode(&sealed, |doc| {
             let a = &mut doc.manifest.assertions.as_mut().unwrap()[0];
-            a.statement.value["ttl"] = serde_json::json!(DAY * 365);
+            a.statement.value["ttl"] = serde_json::json!(DAY);
         });
         assert!(session_ttl(&longer, &f.verifier).is_err());
         assert_eq!(
@@ -1009,17 +1158,32 @@ mod tests {
     #[test]
     fn a_ttl_assertion_moved_to_another_object_is_refused() {
         let f = fixture();
-        let a = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
-        let b = f.sealer.seal(SUB, SID, NOW, DAY, &data()).unwrap();
+        let a = f.sealer.seal(&session(60)).unwrap();
+        let b = f.sealer.seal(&session(DAY)).unwrap();
         let b_assertions = TdfCbor::from_bytes(&b).unwrap().manifest.assertions;
         let moved = reencode(&a, |doc| doc.manifest.assertions = b_assertions);
         assert!(session_ttl(&moved, &f.verifier).is_err());
     }
 
     #[test]
+    fn refuses_a_ttl_over_the_limit_or_from_the_future() {
+        let f = fixture();
+        assert!(f.sealer.seal(&session(DAY + 1)).is_err());
+        let future = SessionSeal {
+            iat: NOW + 3_600,
+            ..session(60)
+        };
+        let sealed = f.sealer.seal(&future).unwrap();
+        assert_eq!(
+            denied(f.kas.open(&sealed, &token(), NOW)),
+            Denied::SessionExpired
+        );
+    }
+
+    #[test]
     fn refuses_a_classical_token() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
         let mut t = token();
         t.alg = TokenSignature::Es256;
         assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::NotPostQuantum);
@@ -1028,7 +1192,7 @@ mod tests {
     #[test]
     fn refuses_another_issuer_an_expired_token_and_another_audience() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
 
         let mut t = token();
         t.iss = "https://evil.example".into();
@@ -1041,6 +1205,70 @@ mod tests {
         let mut t = token();
         t.aud = vec!["arks.arkavo.net".into()];
         assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::Audience);
+    }
+
+    #[test]
+    fn refuses_a_token_for_several_audiences() {
+        // A token that names two services could be replayed by one to the other.
+        let f = fixture();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
+        let mut t = token();
+        t.aud = vec![AUD.into(), "arks.arkavo.net".into()];
+        assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::Audience);
+    }
+
+    #[test]
+    fn refuses_without_proof_of_possession_of_the_session_key() {
+        let f = fixture();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
+
+        let mut t = token();
+        t.cnf = Vec::new();
+        assert_eq!(
+            denied(f.kas.open(&sealed, &t, NOW)),
+            Denied::ProofOfPossession
+        );
+
+        let mut t = token();
+        t.cnf = vec![9u8; 48];
+        assert_eq!(
+            denied(f.kas.open(&sealed, &t, NOW)),
+            Denied::ProofOfPossession
+        );
+
+        let no_key = SessionSeal {
+            cnf: &[],
+            ..session(60)
+        };
+        assert!(f.sealer.seal(&no_key).is_err());
+    }
+
+    #[test]
+    fn refuses_another_generation() {
+        // An older object of the same session can't stand in for the current one.
+        let f = fixture();
+        let older = SessionSeal {
+            generation: GEN - 1,
+            ..session(60)
+        };
+        let sealed = f.sealer.seal(&older).unwrap();
+        assert_eq!(
+            denied(f.kas.open(&sealed, &token(), NOW)),
+            Denied::Generation
+        );
+    }
+
+    #[test]
+    fn the_signed_end_of_a_session_never_opens() {
+        let f = fixture();
+        let end = f.sealer.seal_end(&session(DAY)).unwrap();
+        let ttl = session_ttl(&end, &f.verifier).unwrap();
+        assert!(ttl.ended);
+        assert_eq!(ttl.generation, GEN);
+        assert_eq!(
+            denied(f.kas.open(&end, &token(), NOW)),
+            Denied::SessionEnded
+        );
     }
 
     #[test]
@@ -1059,16 +1287,14 @@ mod tests {
         )
         .unwrap();
         let kas = SessionKas::new(AUD, DEFAULT_AUDIENCE_ATTRIBUTE, verifier, KID, keypair).unwrap();
-        let sealed = other.seal(SUB, SID, NOW, 60, &data()).unwrap();
-        let mut t = token();
-        t.aud = vec![AUD.into(), "arks.arkavo.net".into()];
-        assert_eq!(denied(kas.open(&sealed, &t, NOW)), Denied::Attributes);
+        let sealed = other.seal(&session(60)).unwrap();
+        assert_eq!(denied(kas.open(&sealed, &token(), NOW)), Denied::Attributes);
     }
 
     #[test]
     fn refuses_another_subject_or_session() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
 
         let mut t = token();
         t.sub = "11111111-1111-4111-8111-111111111111".into();
@@ -1082,7 +1308,7 @@ mod tests {
     #[test]
     fn refuses_once_the_ttl_has_run_out() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
         let mut t = token();
         t.exp = NOW + 10_000;
         assert_eq!(
@@ -1094,7 +1320,7 @@ mod tests {
     #[test]
     fn refuses_a_policy_changed_after_sealing() {
         let f = fixture();
-        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let sealed = f.sealer.seal(&session(60)).unwrap();
         // Change the policy's end: the signed assertion no longer names it.
         let tampered = reencode(&sealed, |doc| {
             let info = &mut doc.manifest.encryption_information;
@@ -1139,7 +1365,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let sealed = sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let sealed = sealer.seal(&session(60)).unwrap();
         assert_eq!(kas.open(&sealed, &token(), NOW).unwrap().data, data());
         assert!(kas.public_key_pem().is_none());
     }
