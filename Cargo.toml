@@ -179,7 +179,7 @@ cbor = ["opentdf-protocol/cbor"]
 
 # Session objects as TDF-CBOR for one audience, opened by that service's own
 # ML-KEM-1024 KAS after an Access PDP decision on an ML-DSA-87 token
-session-kas = ["cbor", "kas-client", "dep:opentdf-kas"]
+session-kas = ["cbor", "kas-client", "dep:opentdf-kas", "dep:aws-lc-rs"]
 
 # Deprecated aliases for backwards compatibility
 kas = ["kas-client", "rustls-tls-pq"]

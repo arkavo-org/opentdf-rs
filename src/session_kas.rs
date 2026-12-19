@@ -14,6 +14,11 @@
 //!   `<audience attribute>/value/<audience>`
 //!   (default [`DEFAULT_AUDIENCE_ATTRIBUTE`]).
 //! - Policy `dissem`: the session's subject. `validTo`: the session's end.
+//! - One signed assertion, [`TTL_ASSERTION_ID`]: the issuer's ML-DSA-87
+//!   (FIPS 204) signature over `{iss, sid, iat, ttl}`, the policy and the
+//!   payload's root signature, as a JWS with `alg` `ML-DSA-87`. Its
+//!   `iat + ttl` is the session's end. A store that publishes the object
+//!   (an Iroh node) keeps it for that TTL and no longer: [`session_ttl`].
 //! - Payload: a JSON envelope `{v, aud, sub, sid, exp, data}` that repeats
 //!   the bindings, so a session object copied under another session's id is
 //!   refused after decryption too.
@@ -29,28 +34,35 @@
 //! 2. The token's `iss` is the issuer this KAS trusts, and it has not
 //!    expired.
 //! 3. The token's `aud` names this KAS's audience.
-//! 4. The policy's attributes pass the Access PDP ([`crate::pdp`]) with the
+//! 4. The TTL assertion verifies under the issuer's ML-DSA-87 key, names the
+//!    token's session, and has not run out.
+//! 5. The policy's attributes pass the Access PDP ([`crate::pdp`]) with the
 //!    entitlements the token's audiences grant (`read` on each audience
 //!    value). The PDP knows only this KAS's audience value, so a policy that
 //!    names any other attribute is denied.
-//! 5. The policy's `dissem` is exactly the token's `sub`, and its `validTo`
-//!    is in the future.
-//! 6. The policy binding verifies under the unwrapped key, and after
+//! 6. The policy's `dissem` is exactly the token's `sub`, and its `validTo`
+//!    is the assertion's end.
+//! 7. The policy binding verifies under the unwrapped key, and after
 //!    decryption the envelope's `aud`, `sub`, `sid` and `exp` match the
 //!    token and the policy.
 //!
 //! The KAS private key can stay in an HSM or a cloud KMS
 //! ([`SessionKas::with_decapsulate`]), or in process for an offline KAS
-//! ([`SessionKas::new`]).
+//! ([`SessionKas::new`]). The issuer's signing key can stay in a KMS too:
+//! implement [`SessionSigner`].
 
 use crate::pdp::{AccessPdp, Action, Attribute, AttributeRule, Entitlements, PdpOptions, Value};
 use crate::policy::{AttributePolicy, DataAttribute, Policy};
 use crate::tdf_cbor::TdfCbor;
+use aws_lc_rs::signature::{
+    KeyPair as _, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as B64URL};
 use opentdf_crypto::{MlKemLevel, mlkem_public_key_from_pem};
 use opentdf_kas::policy_binding::verify_standard_policy_binding;
 use opentdf_kas::{KasMlKemKeypair, KasServerError, mlkem_unwrap, mlkem_unwrap_with_decapsulate};
+use opentdf_protocol::{Assertion, AssertionBinding, AssertionStatement};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -64,6 +76,15 @@ pub const READ_ACTION: &str = "read";
 
 /// The envelope version this module writes and reads.
 pub const ENVELOPE_VERSION: u8 = 1;
+
+/// The `id` of the signed TTL assertion.
+pub const TTL_ASSERTION_ID: &str = "session-ttl";
+
+/// The JWS `alg` of the TTL assertion's binding.
+pub const TTL_ASSERTION_ALG: &str = "ML-DSA-87";
+
+/// Domain separator inside the TTL assertion's signed payload.
+const TTL_ASSERTION_CONTEXT: &str = "arkavo-session-ttl-v1";
 
 /// The `mlkem-wrapped` key access type.
 const MLKEM_WRAPPED: &str = "mlkem-wrapped";
@@ -105,6 +126,28 @@ pub struct SessionObject {
     pub data: serde_json::Value,
 }
 
+/// What a session object's verified TTL assertion says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTtl {
+    /// When the session object was sealed (Unix seconds).
+    pub iat: i64,
+    /// How long it lives, in seconds.
+    pub ttl: u64,
+}
+
+impl SessionTtl {
+    /// `iat + ttl`, the session's end.
+    pub fn expires_at(&self) -> i64 {
+        self.iat
+            .saturating_add(i64::try_from(self.ttl).unwrap_or(i64::MAX))
+    }
+
+    /// Seconds left at `now`; zero once run out.
+    pub fn remaining(&self, now: i64) -> u64 {
+        u64::try_from(self.expires_at().saturating_sub(now)).unwrap_or(0)
+    }
+}
+
 /// Why a session object was not opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denied {
@@ -114,14 +157,17 @@ pub enum Denied {
     TokenExpired,
     /// The token does not name this KAS's audience.
     Audience,
+    /// The TTL assertion is missing, does not verify, or does not match this
+    /// object.
+    Assertion,
     /// The policy names an attribute this KAS does not grant.
     Attributes,
     /// The policy's `dissem` or the envelope's `sub` is not the token's.
     Subject,
-    /// The envelope's `sid` is not the token's.
+    /// The assertion's or the envelope's `sid` is not the token's.
     Session,
-    /// The policy's `validTo` or the envelope's `exp` has passed, or they
-    /// disagree.
+    /// The session's TTL has run out, or the policy, assertion and envelope
+    /// disagree on its end.
     SessionExpired,
 }
 
@@ -143,6 +189,112 @@ impl From<KasServerError> for SessionKasError {
     }
 }
 
+/// Signs TTL assertions as the issuer, with ML-DSA-87. Implement it over a
+/// KMS key to keep the issuer's private key out of process.
+pub trait SessionSigner: Send + Sync {
+    /// The issuer (`iss`) the signatures speak for.
+    fn issuer(&self) -> &str;
+    /// An ML-DSA-87 signature (4,627 bytes, empty context) over `message`.
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SessionKasError>;
+}
+
+/// An in-process ML-DSA-87 issuer key.
+pub struct MlDsa87Signer {
+    issuer: String,
+    key: PqdsaKeyPair,
+}
+
+impl std::fmt::Debug for MlDsa87Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsa87Signer")
+            .field("issuer", &self.issuer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MlDsa87Signer {
+    /// A new random key.
+    pub fn generate(issuer: &str) -> Result<Self, SessionKasError> {
+        let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)
+            .map_err(|_| SessionKasError::Crypto("ML-DSA-87 key generation failed".into()))?;
+        Ok(Self {
+            issuer: issuer.to_string(),
+            key,
+        })
+    }
+
+    /// A key from PKCS#8 DER.
+    pub fn from_pkcs8(issuer: &str, der: &[u8]) -> Result<Self, SessionKasError> {
+        let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_87_SIGNING, der)
+            .map_err(|_| SessionKasError::Config("not an ML-DSA-87 PKCS#8 key".into()))?;
+        Ok(Self {
+            issuer: issuer.to_string(),
+            key,
+        })
+    }
+
+    /// The verifier for this key.
+    pub fn verifier(&self) -> MlDsa87Verifier {
+        MlDsa87Verifier {
+            issuer: self.issuer.clone(),
+            public_key: self.key.public_key().as_ref().to_vec(),
+        }
+    }
+}
+
+impl SessionSigner for MlDsa87Signer {
+    fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SessionKasError> {
+        let mut signature = vec![0u8; ML_DSA_87_SIGNING.signature_len()];
+        let n = self
+            .key
+            .sign(message, &mut signature)
+            .map_err(|_| SessionKasError::Crypto("ML-DSA-87 signing failed".into()))?;
+        signature.truncate(n);
+        Ok(signature)
+    }
+}
+
+/// The issuer's ML-DSA-87 public key, for checking TTL assertions.
+#[derive(Debug, Clone)]
+pub struct MlDsa87Verifier {
+    issuer: String,
+    public_key: Vec<u8>,
+}
+
+impl MlDsa87Verifier {
+    /// `public_key` is the raw 2,592-byte ML-DSA-87 public key.
+    pub fn new(issuer: &str, public_key: &[u8]) -> Result<Self, SessionKasError> {
+        if issuer.is_empty() {
+            return Err(SessionKasError::Config("issuer is required".into()));
+        }
+        if public_key.len() != 2592 {
+            return Err(SessionKasError::Config(format!(
+                "an ML-DSA-87 public key is 2592 bytes, not {}",
+                public_key.len()
+            )));
+        }
+        Ok(Self {
+            issuer: issuer.to_string(),
+            public_key: public_key.to_vec(),
+        })
+    }
+
+    /// The issuer this key speaks for.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ML_DSA_87, &self.public_key)
+            .verify(message, signature)
+            .is_ok()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -152,6 +304,143 @@ struct Envelope {
     sid: String,
     exp: i64,
     data: serde_json::Value,
+}
+
+/// The TTL assertion's statement value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct TtlStatement {
+    iss: String,
+    sid: String,
+    iat: i64,
+    ttl: u64,
+}
+
+/// What the TTL assertion's JWS signs. It names the TDF's policy and its
+/// payload's root signature, so the assertion can't be moved to another
+/// session object.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct TtlSigned {
+    ctx: String,
+    statement: TtlStatement,
+    policy: String,
+    #[serde(rename = "rootSignature")]
+    root_signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JwsHeader {
+    alg: String,
+}
+
+fn ttl_assertion(
+    signer: &dyn SessionSigner,
+    statement: TtlStatement,
+    policy_b64: &str,
+    root_signature: &str,
+) -> Result<Assertion, SessionKasError> {
+    let header = serde_json::to_vec(&JwsHeader {
+        alg: TTL_ASSERTION_ALG.into(),
+    })
+    .map_err(|e| SessionKasError::Malformed(e.to_string()))?;
+    let payload = serde_json::to_vec(&TtlSigned {
+        ctx: TTL_ASSERTION_CONTEXT.into(),
+        statement: statement.clone(),
+        policy: policy_b64.into(),
+        root_signature: root_signature.into(),
+    })
+    .map_err(|e| SessionKasError::Malformed(e.to_string()))?;
+    let signing_input = format!("{}.{}", B64URL.encode(header), B64URL.encode(payload));
+    let signature = signer.sign(signing_input.as_bytes())?;
+    Ok(Assertion {
+        id: TTL_ASSERTION_ID.into(),
+        assertion_type: "other".into(),
+        scope: "tdo".into(),
+        applies_to_state: Some("encrypted".into()),
+        statement: AssertionStatement {
+            format: "json-structured".into(),
+            schema: Some("urn:arkavo:session-ttl:v1".into()),
+            value: serde_json::to_value(&statement)
+                .map_err(|e| SessionKasError::Malformed(e.to_string()))?,
+        },
+        binding: Some(AssertionBinding {
+            method: "jws".into(),
+            signature: format!("{signing_input}.{}", B64URL.encode(signature)),
+        }),
+    })
+}
+
+/// Verify `doc`'s TTL assertion under `verifier`. Not a decision on its own:
+/// it says what the issuer signed, not whether it has run out.
+fn verify_ttl_assertion(
+    doc: &TdfCbor,
+    verifier: &MlDsa87Verifier,
+) -> Result<TtlStatement, SessionKasError> {
+    let deny = || SessionKasError::Denied(Denied::Assertion);
+    let assertions = doc.manifest.assertions.as_deref().unwrap_or_default();
+    let mut ttl = assertions.iter().filter(|a| a.id == TTL_ASSERTION_ID);
+    let (Some(assertion), None) = (ttl.next(), ttl.next()) else {
+        return Err(deny());
+    };
+    let binding = assertion.binding.as_ref().ok_or_else(deny)?;
+    if binding.method != "jws" {
+        return Err(deny());
+    }
+    let mut parts = binding.signature.split('.');
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(deny());
+    };
+    let header: JwsHeader = B64URL
+        .decode(h)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(deny)?;
+    if header.alg != TTL_ASSERTION_ALG {
+        return Err(deny());
+    }
+    let signature = B64URL.decode(s).map_err(|_| deny())?;
+    if !verifier.verify(format!("{h}.{p}").as_bytes(), &signature) {
+        return Err(deny());
+    }
+    let signed: TtlSigned = B64URL
+        .decode(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(deny)?;
+    let info = &doc.manifest.encryption_information;
+    let statement: TtlStatement =
+        serde_json::from_value(assertion.statement.value.clone()).map_err(|_| deny())?;
+    if signed.ctx != TTL_ASSERTION_CONTEXT
+        || signed.statement != statement
+        || signed.policy != info.policy
+        || signed.root_signature != info.integrity_information.root_signature.sig
+        || statement.iss != verifier.issuer
+    {
+        return Err(deny());
+    }
+    Ok(statement)
+}
+
+/// The verified TTL of a sealed session object, for a store that publishes
+/// it (an Iroh node keeps it for [`SessionTtl::remaining`] seconds).
+///
+/// Checks only the issuer's signature and its binding to this object; it
+/// releases no key and needs none.
+pub fn session_ttl(
+    session_object: &[u8],
+    verifier: &MlDsa87Verifier,
+) -> Result<SessionTtl, SessionKasError> {
+    let doc = TdfCbor::from_bytes(session_object)
+        .map_err(|e| SessionKasError::Malformed(e.to_string()))?;
+    let s = verify_ttl_assertion(&doc, verifier)?;
+    Ok(SessionTtl {
+        iat: s.iat,
+        ttl: s.ttl,
+    })
 }
 
 /// `<attribute>/value/<audience>`, lowercase, checked as a value FQN.
@@ -180,26 +469,39 @@ fn require_mlkem1024(public_key_pem: &str) -> Result<(), SessionKasError> {
     Ok(())
 }
 
-/// Seals session objects for one audience. Holds only the audience KAS's
-/// public key.
-#[derive(Debug, Clone)]
+/// Seals session objects for one audience, signed by the issuer. Holds only
+/// the audience KAS's public key.
+#[derive(Clone)]
 pub struct SessionSealer {
     audience: String,
     audience_value_fqn: String,
     kas_url: String,
     kid: String,
     public_key_pem: String,
+    signer: Arc<dyn SessionSigner>,
+}
+
+impl std::fmt::Debug for SessionSealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSealer")
+            .field("audience", &self.audience)
+            .field("kas_url", &self.kas_url)
+            .field("kid", &self.kid)
+            .field("issuer", &self.signer.issuer())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionSealer {
-    /// A sealer for `audience`'s KAS at `kas_url`, key `kid`. The key must be
-    /// ML-KEM-1024.
+    /// A sealer for `audience`'s KAS at `kas_url`, key `kid`, signing as
+    /// `signer`. The KAS key must be ML-KEM-1024.
     pub fn new(
         audience: &str,
         audience_attribute: &str,
         kas_url: &str,
         kid: &str,
         public_key_pem: &str,
+        signer: Arc<dyn SessionSigner>,
     ) -> Result<Self, SessionKasError> {
         if kid.is_empty() {
             return Err(SessionKasError::Config("kid is required".into()));
@@ -211,25 +513,29 @@ impl SessionSealer {
             kas_url: kas_url.to_string(),
             kid: kid.to_string(),
             public_key_pem: public_key_pem.to_string(),
+            signer,
         })
     }
 
-    /// Seal `data` as the session object `sid` of `sub`, readable by this
-    /// sealer's audience until `exp` (Unix seconds).
+    /// Seal `data` as the session object `sid` of `sub`, sealed at `iat`
+    /// (Unix seconds) and readable by this sealer's audience for `ttl`
+    /// seconds.
     pub fn seal(
         &self,
         sub: &str,
         sid: &str,
-        exp: i64,
+        iat: i64,
+        ttl: u64,
         data: &serde_json::Value,
     ) -> Result<Vec<u8>, SessionKasError> {
-        if sub.is_empty() || sid.is_empty() {
+        if sub.is_empty() || sid.is_empty() || ttl == 0 {
             return Err(SessionKasError::Malformed(
-                "sub and sid are required".into(),
+                "sub, sid and a non-zero ttl are required".into(),
             ));
         }
+        let exp = SessionTtl { iat, ttl }.expires_at();
         let valid_to = OffsetDateTime::from_unix_timestamp(exp)
-            .map_err(|e| SessionKasError::Malformed(format!("exp: {e}")))?;
+            .map_err(|e| SessionKasError::Malformed(format!("iat + ttl: {e}")))?;
         let attribute = DataAttribute::new(self.audience_value_fqn.clone())
             .map_err(|e| SessionKasError::Config(e.to_string()))?;
         let policy = Policy::new(
@@ -238,23 +544,39 @@ impl SessionSealer {
             vec![sub.to_string()],
         )
         .with_time_window(None, Some(valid_to));
-        let plaintext = serde_json::to_vec(&Envelope {
-            v: ENVELOPE_VERSION,
-            aud: self.audience.clone(),
-            sub: sub.to_string(),
-            sid: sid.to_string(),
-            exp,
-            data: data.clone(),
-        })
-        .map_err(|e| SessionKasError::Malformed(e.to_string()))?;
-        TdfCbor::encrypt(&plaintext)
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&Envelope {
+                v: ENVELOPE_VERSION,
+                aud: self.audience.clone(),
+                sub: sub.to_string(),
+                sid: sid.to_string(),
+                exp,
+                data: data.clone(),
+            })
+            .map_err(|e| SessionKasError::Malformed(e.to_string()))?,
+        );
+        let mut doc = TdfCbor::encrypt(&plaintext)
             .kas_url(&self.kas_url)
             .kas_public_key(&self.public_key_pem)
             .kas_key_id(&self.kid)
             .policy(policy)
             .mime_type("application/json")
             .build()
-            .and_then(|doc| doc.to_bytes())
+            .map_err(|e| SessionKasError::Crypto(e.to_string()))?;
+        let info = &doc.manifest.encryption_information;
+        let assertion = ttl_assertion(
+            &*self.signer,
+            TtlStatement {
+                iss: self.signer.issuer().to_string(),
+                sid: sid.to_string(),
+                iat,
+                ttl,
+            },
+            &info.policy,
+            &info.integrity_information.root_signature.sig,
+        )?;
+        doc.manifest.assertions = Some(vec![assertion]);
+        doc.to_bytes()
             .map_err(|e| SessionKasError::Crypto(e.to_string()))
     }
 }
@@ -272,8 +594,9 @@ enum KeySource {
 /// One service's KAS for its own session objects.
 pub struct SessionKas {
     audience: String,
+    audience_attribute: String,
     audience_value_fqn: String,
-    issuer: String,
+    issuer: MlDsa87Verifier,
     kid: String,
     key: KeySource,
     pdp: AccessPdp,
@@ -283,7 +606,7 @@ impl std::fmt::Debug for SessionKas {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionKas")
             .field("audience", &self.audience)
-            .field("issuer", &self.issuer)
+            .field("issuer", &self.issuer.issuer)
             .field("kid", &self.kid)
             .finish_non_exhaustive()
     }
@@ -291,11 +614,11 @@ impl std::fmt::Debug for SessionKas {
 
 impl SessionKas {
     /// A KAS for `audience` with an in-process ML-KEM-1024 key, trusting
-    /// tokens from `issuer`.
+    /// tokens and TTL assertions from `issuer`.
     pub fn new(
         audience: &str,
         audience_attribute: &str,
-        issuer: &str,
+        issuer: MlDsa87Verifier,
         kid: &str,
         keypair: KasMlKemKeypair,
     ) -> Result<Self, SessionKasError> {
@@ -317,7 +640,7 @@ impl SessionKas {
     pub fn with_decapsulate(
         audience: &str,
         audience_attribute: &str,
-        issuer: &str,
+        issuer: MlDsa87Verifier,
         kid: &str,
         decapsulate: Decapsulate,
     ) -> Result<Self, SessionKasError> {
@@ -333,22 +656,21 @@ impl SessionKas {
     fn build(
         audience: &str,
         audience_attribute: &str,
-        issuer: &str,
+        issuer: MlDsa87Verifier,
         kid: &str,
         key: KeySource,
     ) -> Result<Self, SessionKasError> {
-        if issuer.is_empty() || kid.is_empty() {
-            return Err(SessionKasError::Config(
-                "issuer and kid are required".into(),
-            ));
+        if kid.is_empty() {
+            return Err(SessionKasError::Config("kid is required".into()));
         }
         let audience = audience.to_ascii_lowercase();
-        let audience_value_fqn = audience_value_fqn(audience_attribute, &audience)?;
+        let audience_attribute = audience_attribute
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let audience_value_fqn = audience_value_fqn(&audience_attribute, &audience)?;
         let pdp = AccessPdp::new(
             vec![Attribute {
-                fqn: audience_attribute
-                    .trim_end_matches('/')
-                    .to_ascii_lowercase(),
+                fqn: audience_attribute.clone(),
                 rule: AttributeRule::AllOf,
                 values: vec![Value {
                     fqn: audience_value_fqn.clone(),
@@ -362,8 +684,9 @@ impl SessionKas {
         .map_err(|e| SessionKasError::Config(e.to_string()))?;
         Ok(Self {
             audience,
+            audience_attribute,
             audience_value_fqn,
-            issuer: issuer.to_string(),
+            issuer,
             kid: kid.to_string(),
             key,
             pdp,
@@ -396,7 +719,7 @@ impl SessionKas {
         if token.alg != TokenSignature::MlDsa87 {
             return deny(Denied::NotPostQuantum);
         }
-        if token.iss != self.issuer {
+        if token.iss != self.issuer.issuer {
             return deny(Denied::Issuer);
         }
         if token.exp <= now {
@@ -430,13 +753,27 @@ impl SessionKas {
                 "key access names another key".into(),
             ));
         }
+
+        // 4: the issuer's signed TTL.
+        let statement = verify_ttl_assertion(&doc, &self.issuer)?;
+        if statement.sid != token.sid {
+            return deny(Denied::Session);
+        }
+        let lifetime = SessionTtl {
+            iat: statement.iat,
+            ttl: statement.ttl,
+        };
+        if lifetime.remaining(now) == 0 {
+            return deny(Denied::SessionExpired);
+        }
+
         let policy_json = BASE64
             .decode(&info.policy)
             .map_err(|e| SessionKasError::Malformed(format!("policy: {e}")))?;
         let policy: Policy = serde_json::from_slice(&policy_json)
             .map_err(|e| SessionKasError::Malformed(format!("policy: {e}")))?;
 
-        // 4: the attributes, through the Access PDP.
+        // 5: the attributes, through the Access PDP.
         let mut resource = Vec::with_capacity(policy.body.attributes.len());
         for a in &policy.body.attributes {
             match a {
@@ -452,7 +789,7 @@ impl SessionKas {
         }
         let mut entitlements = Entitlements::new();
         for aud in &token.aud {
-            if let Ok(fqn) = audience_value_fqn(&self.audience_attribute(), aud) {
+            if let Ok(fqn) = audience_value_fqn(&self.audience_attribute, aud) {
                 entitlements.insert(fqn, vec![READ_ACTION.to_string()]);
             }
         }
@@ -464,18 +801,16 @@ impl SessionKas {
             return deny(Denied::Attributes);
         }
 
-        // 5: subject and lifetime.
+        // 6: subject, and one end for the session.
         if policy.body.dissem.as_slice() != [token.sub.clone()] {
             return deny(Denied::Subject);
         }
-        let Some(valid_to) = policy.valid_to.map(OffsetDateTime::unix_timestamp) else {
-            return deny(Denied::SessionExpired);
-        };
-        if valid_to <= now {
+        let valid_to = policy.valid_to.map(OffsetDateTime::unix_timestamp);
+        if valid_to != Some(lifetime.expires_at()) {
             return deny(Denied::SessionExpired);
         }
 
-        // 6: key release, binding, decryption and the envelope.
+        // 7: key release, binding, decryption and the envelope.
         let wrapped = BASE64
             .decode(&key_access.wrapped_key)
             .map_err(|e| SessionKasError::Malformed(format!("wrappedKey: {e}")))?;
@@ -507,7 +842,7 @@ impl SessionKas {
         if envelope.sid != token.sid {
             return deny(Denied::Session);
         }
-        if envelope.exp != valid_to {
+        if envelope.exp != lifetime.expires_at() {
             return deny(Denied::SessionExpired);
         }
         Ok(SessionObject {
@@ -516,13 +851,6 @@ impl SessionKas {
             exp: envelope.exp,
             data: envelope.data,
         })
-    }
-
-    fn audience_attribute(&self) -> String {
-        self.audience_value_fqn
-            .rsplit_once("/value/")
-            .map(|(attr, _)| attr.to_string())
-            .unwrap_or_default()
     }
 }
 
@@ -537,8 +865,17 @@ mod tests {
     const SID: &str = "6b1f0d2e-8c43-8e8a-b1a2-5f3c0e9d7a11";
     const KID: &str = "s1";
     const NOW: i64 = 1_800_000_000;
+    const DAY: u64 = 86_400;
 
-    fn kas_and_sealer() -> (SessionKas, SessionSealer) {
+    struct Fixture {
+        kas: SessionKas,
+        sealer: SessionSealer,
+        verifier: MlDsa87Verifier,
+    }
+
+    fn fixture() -> Fixture {
+        let signer = MlDsa87Signer::generate(ISS).unwrap();
+        let verifier = signer.verifier();
         let keypair = KasMlKemKeypair::generate(MlKemLevel::Kem1024).unwrap();
         let sealer = SessionSealer::new(
             AUD,
@@ -546,10 +883,22 @@ mod tests {
             "https://media.arkavo.net/kas",
             KID,
             keypair.public_key_pem(),
+            Arc::new(signer),
         )
         .unwrap();
-        let kas = SessionKas::new(AUD, DEFAULT_AUDIENCE_ATTRIBUTE, ISS, KID, keypair).unwrap();
-        (kas, sealer)
+        let kas = SessionKas::new(
+            AUD,
+            DEFAULT_AUDIENCE_ATTRIBUTE,
+            verifier.clone(),
+            KID,
+            keypair,
+        )
+        .unwrap();
+        Fixture {
+            kas,
+            sealer,
+            verifier,
+        }
     }
 
     fn token() -> VerifiedToken {
@@ -574,21 +923,27 @@ mod tests {
         }
     }
 
+    fn reencode(sealed: &[u8], edit: impl FnOnce(&mut TdfCbor)) -> Vec<u8> {
+        let mut doc = TdfCbor::from_bytes(sealed).unwrap();
+        edit(&mut doc);
+        doc.to_bytes().unwrap()
+    }
+
     #[test]
     fn round_trips_for_its_audience() {
-        let (kas, sealer) = kas_and_sealer();
-        let sealed = sealer.seal(SUB, SID, NOW + 86_400, &data()).unwrap();
-        let opened = kas.open(&sealed, &token(), NOW).unwrap();
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, DAY, &data()).unwrap();
+        let opened = f.kas.open(&sealed, &token(), NOW).unwrap();
         assert_eq!(opened.sid, SID);
         assert_eq!(opened.sub, SUB);
-        assert_eq!(opened.exp, NOW + 86_400);
+        assert_eq!(opened.exp, NOW + DAY as i64);
         assert_eq!(opened.data, data());
     }
 
     #[test]
     fn policy_names_only_the_audience_and_the_subject() {
-        let (_, sealer) = kas_and_sealer();
-        let sealed = sealer.seal(SUB, SID, NOW + 60, &data()).unwrap();
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
         let doc = TdfCbor::from_bytes(&sealed).unwrap();
         let info = &doc.manifest.encryption_information;
         assert_eq!(info.key_access[0].access_type, MLKEM_WRAPPED);
@@ -602,46 +957,109 @@ mod tests {
     }
 
     #[test]
+    fn the_ttl_assertion_is_the_store_ttl() {
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, DAY, &data()).unwrap();
+        let ttl = session_ttl(&sealed, &f.verifier).unwrap();
+        assert_eq!(ttl, SessionTtl { iat: NOW, ttl: DAY });
+        assert_eq!(ttl.remaining(NOW + 100), DAY - 100);
+        assert_eq!(ttl.remaining(NOW + DAY as i64 + 1), 0);
+        let doc = TdfCbor::from_bytes(&sealed).unwrap();
+        let assertion = &doc.manifest.assertions.as_ref().unwrap()[0];
+        let header = assertion
+            .binding
+            .as_ref()
+            .unwrap()
+            .signature
+            .split('.')
+            .next()
+            .unwrap();
+        assert_eq!(
+            B64URL.decode(header).unwrap(),
+            br#"{"alg":"ML-DSA-87"}"#.to_vec()
+        );
+    }
+
+    #[test]
+    fn a_ttl_from_another_issuer_or_a_changed_ttl_is_refused() {
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let stranger = MlDsa87Signer::generate(ISS).unwrap().verifier();
+        assert!(matches!(
+            session_ttl(&sealed, &stranger),
+            Err(SessionKasError::Denied(Denied::Assertion))
+        ));
+
+        // Lengthen the TTL in the statement: it no longer matches what was signed.
+        let longer = reencode(&sealed, |doc| {
+            let a = &mut doc.manifest.assertions.as_mut().unwrap()[0];
+            a.statement.value["ttl"] = serde_json::json!(DAY * 365);
+        });
+        assert!(session_ttl(&longer, &f.verifier).is_err());
+        assert_eq!(
+            denied(f.kas.open(&longer, &token(), NOW)),
+            Denied::Assertion
+        );
+
+        // Drop the assertion.
+        let bare = reencode(&sealed, |doc| doc.manifest.assertions = None);
+        assert_eq!(denied(f.kas.open(&bare, &token(), NOW)), Denied::Assertion);
+    }
+
+    #[test]
+    fn a_ttl_assertion_moved_to_another_object_is_refused() {
+        let f = fixture();
+        let a = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        let b = f.sealer.seal(SUB, SID, NOW, DAY, &data()).unwrap();
+        let b_assertions = TdfCbor::from_bytes(&b).unwrap().manifest.assertions;
+        let moved = reencode(&a, |doc| doc.manifest.assertions = b_assertions);
+        assert!(session_ttl(&moved, &f.verifier).is_err());
+    }
+
+    #[test]
     fn refuses_a_classical_token() {
-        let (kas, sealer) = kas_and_sealer();
-        let sealed = sealer.seal(SUB, SID, NOW + 60, &data()).unwrap();
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
         let mut t = token();
         t.alg = TokenSignature::Es256;
-        assert_eq!(denied(kas.open(&sealed, &t, NOW)), Denied::NotPostQuantum);
+        assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::NotPostQuantum);
     }
 
     #[test]
     fn refuses_another_issuer_an_expired_token_and_another_audience() {
-        let (kas, sealer) = kas_and_sealer();
-        let sealed = sealer.seal(SUB, SID, NOW + 60, &data()).unwrap();
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
 
         let mut t = token();
         t.iss = "https://evil.example".into();
-        assert_eq!(denied(kas.open(&sealed, &t, NOW)), Denied::Issuer);
+        assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::Issuer);
 
         let mut t = token();
         t.exp = NOW;
-        assert_eq!(denied(kas.open(&sealed, &t, NOW)), Denied::TokenExpired);
+        assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::TokenExpired);
 
         let mut t = token();
         t.aud = vec!["arks.arkavo.net".into()];
-        assert_eq!(denied(kas.open(&sealed, &t, NOW)), Denied::Audience);
+        assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::Audience);
     }
 
     #[test]
     fn refuses_a_session_object_sealed_for_another_audience() {
+        let signer = MlDsa87Signer::generate(ISS).unwrap();
+        let verifier = signer.verifier();
         let keypair = KasMlKemKeypair::generate(MlKemLevel::Kem1024).unwrap();
-        // Same key, other audience: only the attribute differs.
+        // Same keys, other audience: only the attribute differs.
         let other = SessionSealer::new(
             "arks.arkavo.net",
             DEFAULT_AUDIENCE_ATTRIBUTE,
             "https://media.arkavo.net/kas",
             KID,
             keypair.public_key_pem(),
+            Arc::new(signer),
         )
         .unwrap();
-        let kas = SessionKas::new(AUD, DEFAULT_AUDIENCE_ATTRIBUTE, ISS, KID, keypair).unwrap();
-        let sealed = other.seal(SUB, SID, NOW + 60, &data()).unwrap();
+        let kas = SessionKas::new(AUD, DEFAULT_AUDIENCE_ATTRIBUTE, verifier, KID, keypair).unwrap();
+        let sealed = other.seal(SUB, SID, NOW, 60, &data()).unwrap();
         let mut t = token();
         t.aud = vec![AUD.into(), "arks.arkavo.net".into()];
         assert_eq!(denied(kas.open(&sealed, &t, NOW)), Denied::Attributes);
@@ -649,61 +1067,70 @@ mod tests {
 
     #[test]
     fn refuses_another_subject_or_session() {
-        let (kas, sealer) = kas_and_sealer();
-        let sealed = sealer.seal(SUB, SID, NOW + 60, &data()).unwrap();
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
 
         let mut t = token();
         t.sub = "11111111-1111-4111-8111-111111111111".into();
-        assert_eq!(denied(kas.open(&sealed, &t, NOW)), Denied::Subject);
+        assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::Subject);
 
         let mut t = token();
         t.sid = "22222222-2222-8222-8222-222222222222".into();
-        assert_eq!(denied(kas.open(&sealed, &t, NOW)), Denied::Session);
+        assert_eq!(denied(f.kas.open(&sealed, &t, NOW)), Denied::Session);
     }
 
     #[test]
-    fn refuses_an_ended_session() {
-        let (kas, sealer) = kas_and_sealer();
-        let sealed = sealer.seal(SUB, SID, NOW + 60, &data()).unwrap();
+    fn refuses_once_the_ttl_has_run_out() {
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
         let mut t = token();
         t.exp = NOW + 10_000;
         assert_eq!(
-            denied(kas.open(&sealed, &t, NOW + 60)),
+            denied(f.kas.open(&sealed, &t, NOW + 60)),
             Denied::SessionExpired
         );
     }
 
     #[test]
     fn refuses_a_policy_changed_after_sealing() {
-        let (kas, sealer) = kas_and_sealer();
-        let sealed = sealer.seal(SUB, SID, NOW + 60, &data()).unwrap();
-        let mut doc = TdfCbor::from_bytes(&sealed).unwrap();
-        // Extend the session's end: the policy binding no longer verifies.
-        let info = &mut doc.manifest.encryption_information;
-        let mut policy: Policy =
-            serde_json::from_slice(&BASE64.decode(&info.policy).unwrap()).unwrap();
-        policy.valid_to = Some(OffsetDateTime::from_unix_timestamp(NOW + 999_999).unwrap());
-        info.policy = BASE64.encode(serde_json::to_vec(&policy).unwrap());
-        let tampered = doc.to_bytes().unwrap();
-        assert!(matches!(
-            kas.open(&tampered, &token(), NOW),
-            Err(SessionKasError::Crypto(_))
-        ));
+        let f = fixture();
+        let sealed = f.sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
+        // Change the policy's end: the signed assertion no longer names it.
+        let tampered = reencode(&sealed, |doc| {
+            let info = &mut doc.manifest.encryption_information;
+            let mut policy: Policy =
+                serde_json::from_slice(&BASE64.decode(&info.policy).unwrap()).unwrap();
+            policy.valid_to = Some(OffsetDateTime::from_unix_timestamp(NOW + 999_999).unwrap());
+            info.policy = BASE64.encode(serde_json::to_vec(&policy).unwrap());
+        });
+        assert_eq!(
+            denied(f.kas.open(&tampered, &token(), NOW)),
+            Denied::Assertion
+        );
     }
 
     #[test]
     fn opens_with_an_external_decapsulate() {
+        let signer = MlDsa87Signer::generate(ISS).unwrap();
+        let verifier = signer.verifier();
         let (public, private) = MlKemWrapper::new(MlKemLevel::Kem1024)
             .generate_keypair()
             .unwrap();
         let pem = opentdf_crypto::mlkem_public_key_to_pem(MlKemLevel::Kem1024, &public).unwrap();
-        let sealer =
-            SessionSealer::new(AUD, DEFAULT_AUDIENCE_ATTRIBUTE, "https://kas", KID, &pem).unwrap();
+        let sealer = SessionSealer::new(
+            AUD,
+            DEFAULT_AUDIENCE_ATTRIBUTE,
+            "https://kas",
+            KID,
+            &pem,
+            Arc::new(signer),
+        )
+        .unwrap();
         let private = Arc::new(private);
         let kas = SessionKas::with_decapsulate(
             AUD,
             DEFAULT_AUDIENCE_ATTRIBUTE,
-            ISS,
+            verifier,
             KID,
             Arc::new(move |ct: &[u8]| {
                 MlKemWrapper::new(MlKemLevel::Kem1024)
@@ -712,13 +1139,15 @@ mod tests {
             }),
         )
         .unwrap();
-        let sealed = sealer.seal(SUB, SID, NOW + 60, &data()).unwrap();
+        let sealed = sealer.seal(SUB, SID, NOW, 60, &data()).unwrap();
         assert_eq!(kas.open(&sealed, &token(), NOW).unwrap().data, data());
         assert!(kas.public_key_pem().is_none());
     }
 
     #[test]
-    fn sealer_refuses_an_ml_kem_768_key() {
+    fn refuses_an_ml_kem_768_key() {
+        let signer = MlDsa87Signer::generate(ISS).unwrap();
+        let verifier = signer.verifier();
         let keypair = KasMlKemKeypair::generate(MlKemLevel::Kem768).unwrap();
         let err = SessionSealer::new(
             AUD,
@@ -726,9 +1155,10 @@ mod tests {
             "https://kas",
             KID,
             keypair.public_key_pem(),
+            Arc::new(signer),
         )
         .unwrap_err();
         assert!(matches!(err, SessionKasError::Config(_)));
-        assert!(SessionKas::new(AUD, DEFAULT_AUDIENCE_ATTRIBUTE, ISS, KID, keypair).is_err());
+        assert!(SessionKas::new(AUD, DEFAULT_AUDIENCE_ATTRIBUTE, verifier, KID, keypair).is_err());
     }
 }
