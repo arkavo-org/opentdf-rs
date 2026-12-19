@@ -51,6 +51,8 @@ ed25519-dalek = { version = "3", optional = true }
 # Not used directly. ed25519-dalek 3.0 accepts curve25519-dalek 5.0.0, which
 # RUSTSEC-2026-0620 still covers; this keeps every resolve on the fixed 5.1.
 curve25519-dalek = { version = "5.1", default-features = false, optional = true }
+# Per-service session KAS (`session-kas`): ML-KEM-1024 unwrap and policy binding
+opentdf-kas = { path = "crates/kas", version = "0.26.1", features = ["mlkem"], optional = true }
 
 # time needs wasm-bindgen feature for WASM Date interop (OffsetDateTime::now_utc)
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -174,6 +176,10 @@ native-tls = ["reqwest?/native-tls"]
 
 # TDF-CBOR format support (optional)
 cbor = ["opentdf-protocol/cbor"]
+
+# Session objects as TDF-CBOR for one audience, opened by that service's own
+# ML-KEM-1024 KAS after an Access PDP decision on an ML-DSA-87 token
+session-kas = ["cbor", "kas-client", "dep:opentdf-kas"]
 
 # Deprecated aliases for backwards compatibility
 kas = ["kas-client", "rustls-tls-pq"]
