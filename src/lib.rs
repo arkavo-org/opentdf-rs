@@ -98,6 +98,9 @@ pub mod jsonrpc;
 #[cfg(feature = "cbor")]
 pub mod tdf_cbor;
 
+#[cfg(feature = "session-kas")]
+pub mod session_kas;
+
 // Prelude for convenient imports
 pub mod prelude;
 
