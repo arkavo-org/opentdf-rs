@@ -339,7 +339,7 @@ jobs:
 
       - name: Start key-management KAS (km1)
         id: kas-km1
-        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        uses: opentdf/platform/test/start-additional-kas@dd44d5e543be30a95b87318bfead8ec66be42b0f # ci-startup-yaml-fix (opentdf/platform#3750)
         with:
           ec-tdf-enabled: true
           key-management: ${{ steps.km-check.outputs.supported }}
@@ -351,7 +351,7 @@ jobs:
 
       - name: Start key-management KAS (km2)
         id: kas-km2
-        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        uses: opentdf/platform/test/start-additional-kas@dd44d5e543be30a95b87318bfead8ec66be42b0f # ci-startup-yaml-fix (opentdf/platform#3750)
         with:
           ec-tdf-enabled: true
           key-management: ${{ steps.km-check.outputs.supported }}
@@ -365,7 +365,7 @@ jobs:
       # values, definitions and namespaces to (fixtures/kas.py).
       - name: Start additional KAS (alpha)
         id: kas-alpha
-        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        uses: opentdf/platform/test/start-additional-kas@dd44d5e543be30a95b87318bfead8ec66be42b0f # ci-startup-yaml-fix (opentdf/platform#3750)
         with:
           ec-tdf-enabled: true
           kas-name: alpha
@@ -376,7 +376,7 @@ jobs:
 
       - name: Start additional KAS (beta)
         id: kas-beta
-        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        uses: opentdf/platform/test/start-additional-kas@dd44d5e543be30a95b87318bfead8ec66be42b0f # ci-startup-yaml-fix (opentdf/platform#3750)
         with:
           ec-tdf-enabled: true
           kas-name: beta
@@ -387,7 +387,7 @@ jobs:
 
       - name: Start additional KAS (gamma)
         id: kas-gamma
-        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        uses: opentdf/platform/test/start-additional-kas@dd44d5e543be30a95b87318bfead8ec66be42b0f # ci-startup-yaml-fix (opentdf/platform#3750)
         with:
           ec-tdf-enabled: true
           kas-name: gamma
@@ -398,7 +398,7 @@ jobs:
 
       - name: Start additional KAS (delta)
         id: kas-delta
-        uses: opentdf/platform/test/start-additional-kas@edba38da74586f96e78b7bae1c0b9bd28e9e4e60 # ci-startup-yaml-fix (opentdf/platform#3750)
+        uses: opentdf/platform/test/start-additional-kas@dd44d5e543be30a95b87318bfead8ec66be42b0f # ci-startup-yaml-fix (opentdf/platform#3750)
         with:
           ec-tdf-enabled: true
           kas-name: delta
