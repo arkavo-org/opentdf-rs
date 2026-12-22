@@ -24,10 +24,13 @@
 //!   in place of the current one, and `ended` marks the signed end of a
 //!   session ([`SessionSealer::seal_end`]), which a store keeps until the TTL
 //!   so a replayed older object can't bring the session back.
-//! - Payload: a JSON envelope `{v, aud, sub, sid, gen, cnf, exp, data}` that
+//! - Payload: a JSON envelope `{v, aud, sub, sid, gen, cnf, exp, row}` that
 //!   repeats the bindings, so a session object copied under another
 //!   session's id is refused after decryption too. `cnf` is the thumbprint of
 //!   the session's device key: the request must prove possession of it.
+//!   `row` is the session row and nothing else ([`SessionRow`]): no
+//!   entitlements, memberships or other account facts, which stay live at
+//!   identity (owner decision, 2026-12-21).
 //!
 //! # The decision ([`SessionKas::open`])
 //!
@@ -148,7 +151,32 @@ pub struct SessionObject {
     pub sub: String,
     pub generation: u64,
     pub exp: i64,
-    pub data: serde_json::Value,
+    pub row: SessionRow,
+}
+
+/// What a session object carries: the session row identity keeps for a
+/// signed-in session (authnz-rs `db/session.rs`), less what only identity
+/// needs. The account (`sub`), the session id, its generation and the device
+/// key's thumbprint (`cnf`) sit beside it in the envelope.
+///
+/// It holds no account facts (entitlements, memberships, account state): a
+/// service reads those live from the platform, so they are never as old as
+/// the session. The renewal credential's hash stays at identity, and so does
+/// the device's public key: a request proves possession of it against the
+/// token's `cnf`, and the envelope's `cnf` must name the same key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRow {
+    /// When the passkey assertion that opened the session happened (Unix
+    /// seconds).
+    pub assertion_at: i64,
+    /// When the session was last renewed (Unix seconds).
+    pub last_renewed_at: i64,
+    /// The session's verified Declared Age Range, as identity's ML-KEM-1024
+    /// TDF-CBOR sealed for the platform, base64. Opaque here: no service
+    /// KAS can open it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_range_tdf: Option<String>,
 }
 
 /// What a session object's verified TTL assertion says.
@@ -344,7 +372,9 @@ struct Envelope {
     /// The device key's thumbprint, base64url.
     cnf: String,
     exp: i64,
-    data: serde_json::Value,
+    /// The session row; none in a signed end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row: Option<SessionRow>,
 }
 
 /// The TTL assertion's statement value.
@@ -579,15 +609,11 @@ impl SessionSealer {
     }
 
     /// Seal the signed end of a session (sign-out, revocation, account
-    /// deletion): generation `session.gen`, no data. A store that holds it
+    /// deletion): generation `session.generation`, no row. A store that holds it
     /// refuses older generations of `session.sid` until its TTL has run out,
     /// and a KAS refuses to open it.
     pub fn seal_end(&self, session: &SessionSeal<'_>) -> Result<Vec<u8>, SessionKasError> {
-        let ended = SessionSeal {
-            data: &serde_json::Value::Null,
-            ..*session
-        };
-        self.seal_inner(&ended, true)
+        self.seal_inner(session, true)
     }
 
     fn seal_inner(
@@ -602,7 +628,7 @@ impl SessionSealer {
             iat,
             ttl,
             cnf,
-            data,
+            row,
         } = *session;
         if sub.is_empty() || sid.is_empty() || ttl == 0 || ttl > MAX_TTL_SECONDS {
             return Err(SessionKasError::Malformed(format!(
@@ -629,7 +655,7 @@ impl SessionSealer {
                 generation,
                 cnf: B64URL.encode(cnf),
                 exp,
-                data: data.clone(),
+                row: (!ended).then(|| row.clone()),
             })
             .map_err(|e| SessionKasError::Malformed(e.to_string()))?,
         );
@@ -678,8 +704,8 @@ pub struct SessionSeal<'a> {
     /// prove possession of. Use an ML-DSA-87 key (a Secure Enclave
     /// `SecureEnclave.MLDSA87` key on Apple devices) and SHA-384.
     pub cnf: &'a [u8],
-    /// The session state the audience reads.
-    pub data: &'a serde_json::Value,
+    /// The session row the audience reads.
+    pub row: &'a SessionRow,
 }
 
 /// A caller-supplied ML-KEM-1024 decapsulation (an HSM or a KMS key): takes
@@ -971,7 +997,9 @@ impl SessionKas {
             sub: envelope.sub,
             generation: envelope.generation,
             exp: envelope.exp,
-            data: envelope.data,
+            row: envelope.row.ok_or_else(|| {
+                SessionKasError::Malformed("a live session object holds its session row".into())
+            })?,
         })
     }
 }
@@ -1025,12 +1053,16 @@ mod tests {
         }
     }
 
-    fn data() -> serde_json::Value {
-        serde_json::json!({ "assertion_at": 1_799_990_000, "renewed": 3 })
+    fn row() -> SessionRow {
+        SessionRow {
+            assertion_at: NOW - 10_000,
+            last_renewed_at: NOW - 60,
+            age_range_tdf: None,
+        }
     }
 
     fn session(ttl: u64) -> SessionSeal<'static> {
-        static DATA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        static ROW: std::sync::OnceLock<SessionRow> = std::sync::OnceLock::new();
         SessionSeal {
             sub: SUB,
             sid: SID,
@@ -1038,7 +1070,7 @@ mod tests {
             iat: NOW,
             ttl,
             cnf: CNF,
-            data: DATA.get_or_init(data),
+            row: ROW.get_or_init(row),
         }
     }
 
@@ -1077,7 +1109,32 @@ mod tests {
         assert_eq!(opened.sub, SUB);
         assert_eq!(opened.generation, GEN);
         assert_eq!(opened.exp, NOW + DAY as i64);
-        assert_eq!(opened.data, data());
+        assert_eq!(opened.row, row());
+    }
+
+    #[test]
+    fn a_row_holds_no_account_facts() {
+        // The row is the session row only: a field such as the token's
+        // entitlements does not parse, so it can't ride in an object.
+        let with_facts = serde_json::json!({
+            "assertion_at": NOW,
+            "last_renewed_at": NOW,
+            "arkavo_entitlements": ["https://arkavo.net/attr/creator/value/publish"],
+        });
+        assert!(serde_json::from_value::<SessionRow>(with_facts).is_err());
+        let age = SessionRow {
+            age_range_tdf: Some("dGRm".into()),
+            ..row()
+        };
+        let f = fixture();
+        let sealed = f
+            .sealer
+            .seal(&SessionSeal {
+                row: &age,
+                ..session(60)
+            })
+            .unwrap();
+        assert_eq!(f.kas.open(&sealed, &token(), NOW).unwrap().row, age);
     }
 
     #[test]
@@ -1366,7 +1423,7 @@ mod tests {
         )
         .unwrap();
         let sealed = sealer.seal(&session(60)).unwrap();
-        assert_eq!(kas.open(&sealed, &token(), NOW).unwrap().data, data());
+        assert_eq!(kas.open(&sealed, &token(), NOW).unwrap().row, row());
         assert!(kas.public_key_pem().is_none());
     }
 
